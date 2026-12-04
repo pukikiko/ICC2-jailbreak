@@ -429,6 +429,7 @@ static int hmi_active;
 static int hmi_resume_pending;      /* fallback: SIGCONT waits for a fresh buttons service */
 static int hmi_video_pending;       /* the layer helper is attaching after a window */
 static int hmi_video_ready;         /* its surface is mapped; wait for buttons to stop */
+static volatile int need_full;      /* the panel lost the last picture; next ack asks for one */
 
 /* nothing writes the bulk-out pipe from the thread that produces a message: the input
  * thread and the frame loop queue, and one writer thread drains input first, then the
@@ -1260,19 +1261,25 @@ static void push_ack(unsigned seq, int status)
     sem_post(&out_sem);
 }
 
-static int pop_ack(unsigned char *m)
+/* take every ack already queued (up to max bytes) so a fast link sends several frame
+ * credits in one bulk-out transfer instead of one wakeup each. a lone ack still leaves
+ * immediately: this never waits for more. */
+static int pop_acks(unsigned char *m, int max)
 {
-    unsigned h = qhead_ack;
+    unsigned h, t;
+    int n = 0;
 
     q_lock();
-    if (h == qtail_ack) {
-        q_unlock();
-        return 0;
+    h = qhead_ack;
+    t = qtail_ack;
+    while (h != t && n + 8 <= max) {
+        memcpy(m + n, qack[h], 8);
+        h = (h + 1) % OUT_MAX;
+        n += 8;
     }
-    memcpy(m, qack[h], 8);
-    qhead_ack = (h + 1) % OUT_MAX;
+    qhead_ack = h;
     q_unlock();
-    return 8;
+    return n;
 }
 
 static void send_ready(void)
@@ -1285,6 +1292,13 @@ static void send_ready(void)
 
 static void send_ack(unsigned seq, int status)
 {
+    if (need_full) {
+        /* the layer helper attached a fresh surface (or the hmi handed the panel back):
+         * the host's last picture is not on it, so a changed-row/pixel update against the
+         * old base would leave holes. ask for a complete picture with this credit. */
+        need_full = 0;
+        status |= 4;
+    }
     push_ack(seq, status);
 }
 
@@ -1330,7 +1344,7 @@ static void *writer_thread(void *arg)
         int n = pop_input(m);
 
         if (!n) {
-            n = pop_ack(m);
+            n = pop_acks(m, (int)sizeof m);
         }
         if (!n && mic_cfg_pending) {
             mic_cfg_pending = 0;
@@ -1363,7 +1377,7 @@ static void *writer_thread(void *arg)
             m[1] = 'I';
             m[2] = LI_CAPS;
             m[3] = LI_CAPS_VER;
-            m[4] = LR_CAP_BANDS;
+            m[4] = LR_CAP_BANDS | LR_CAP_DELTA;
             m[5] = m[6] = m[7] = 0;
             n = LI_CAPS_LEN;
         }
@@ -1684,10 +1698,11 @@ static int read_header(unsigned *type, unsigned *len, unsigned *seq, unsigned *t
         (*type == LR_FRAME && (!expected_len || *len != (unsigned)expected_len)) ||
         (*type == LR_BANDS && (!expected_len || *len < LR_BAND_MAP ||
                               *len > (unsigned)expected_len + LR_BAND_MAP)) ||
+        (*type == LR_DELTA && (!expected_len || *len < 4 || *len > LR_DELTA_MAX)) ||
         (*type == LR_AUDIO_CFG && *len != LR_AUDIO_CFG_LEN) ||
         (*type == LR_AUDIO && *len != AUDIO_OUT_CHUNK_BYTES) ||
         (*type != LR_MODE && *type != LR_FRAME && *type != LR_BANDS &&
-         *type != LR_AUDIO_CFG && *type != LR_AUDIO)) {
+         *type != LR_DELTA && *type != LR_AUDIO_CFG && *type != LR_AUDIO)) {
         return 2;                   /* not a header: keep scanning */
     }
     return 1;
@@ -1814,7 +1829,119 @@ static int read_bands(unsigned len)
     return 0;
 }
 
-/* ---- panel --------------------------------------------------------------------- */
+/* a message body that is not shown (an HMI window): skip the header padding, the payload
+ * and the payload's own padding, so the next header starts where the host put it. */
+static int skip_payload(unsigned len)
+{
+    int pad;
+
+    if (skip_pad(LR_MSG - LR_HEADER) < 0) {
+        return -1;
+    }
+    if (len && discard((int)len) < 0) {
+        return -1;
+    }
+    pad = (int)((LR_MSG - (len % LR_MSG)) % LR_MSG);
+    if (pad && skip_pad(pad) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+/* copy rgb565 pixels into the scanout mapping. the host aligns every run to an even x
+ * and an even length, so this is a 32-bit word copy (two pixels a store). the panel is
+ * uncached, and a generic small-memcpy path there costs more guest instructions than the
+ * whole raw dma did; four words an iteration keeps the loop tight. */
+static void delta_copy(unsigned char *dst, const unsigned char *src, unsigned pixels)
+{
+    unsigned i, words = pixels / 2;
+
+    if (!(((unsigned long)dst | (unsigned long)src) & 3u)) {
+        unsigned *d = (unsigned *)dst;
+        const unsigned *s = (const unsigned *)src;
+
+        for (i = 0; i + 4 <= words; i += 4) {
+            d[i] = s[i];
+            d[i + 1] = s[i + 1];
+            d[i + 2] = s[i + 2];
+            d[i + 3] = s[i + 3];
+        }
+        for (; i < words; i++) {
+            d[i] = s[i];
+        }
+        return;
+    }
+    for (i = 0; i < pixels; i++) {
+        ((unsigned short *)dst)[i] = ((const unsigned short *)src)[i];
+    }
+}
+
+/* changed-pixel update: a u16 segment count, u16 zero, then count * { u16 y, u16 x,
+ * u16 pixels, u16 zero, rgb565 data }. the payload is read into the scratch buffer and
+ * each run copied into its scanout row; the wire cost is only what actually moved. */
+static int read_delta(unsigned len)
+{
+    unsigned char *buf = raw_usb_scratch();
+    unsigned count, i;
+    unsigned char *p, *end;
+    int pad;
+
+    if (len < 4 || len > (unsigned)raw_usb_scratch_size()) {
+        return -1;
+    }
+    if (skip_pad(LR_MSG - LR_HEADER) < 0) {
+        return -1;
+    }
+    if (len % raw_usb_mps() == 0) {
+        /* the payload is one maxpacket-aligned message: read it straight into the
+         * dma-safe scratch buffer instead of copying through the staging ring */
+        int r = raw_usb_read_dma(buf, (int)len, LINK_DEAD_US / 1000, (int)len);
+
+        if (r == -2) {
+            if (read_exact(buf, (int)len) < 0) {
+                return -1;
+            }
+        } else if (r < 0) {
+            return -1;
+        }
+    } else if (read_exact(buf, (int)len) < 0) {
+        return -1;
+    }
+    pad = (int)((LR_MSG - (len % LR_MSG)) % LR_MSG);
+    if (pad && skip_pad(pad) < 0) {
+        return -1;
+    }
+    count = rd16le(buf);
+    if (count > LR_DELTA_MAX_SEGS) {
+        return -1;
+    }
+    p = buf + 4;
+    end = buf + len;
+    for (i = 0; i < count; i++) {
+        unsigned y, x, n;
+
+        if ((unsigned)(end - p) < LR_DELTA_SEG_HDR) {
+            return -1;
+        }
+        y = rd16le(p);
+        x = rd16le(p + 2);
+        n = rd16le(p + 4);
+        p += LR_DELTA_SEG_HDR;
+        if (!n || (n & 1) || (x & 1) || y >= fb.height || x + n > fb.width ||
+            (unsigned)(end - p) < n * 2) {
+            return -1;
+        }
+        delta_copy((unsigned char *)fb.pixels + (size_t)y * fb.stride + (size_t)x * 2,
+                   p, n);
+        p += n * 2;
+    }
+    while (p < end) {
+        if (*p++) {
+            return -1;          /* only the maxpacket padding may follow the segments */
+        }
+    }
+    return p == end ? 0 : -1;
+}
 
 static void panel_clear(pixel c)
 {
@@ -2043,6 +2170,7 @@ static void hmi_window_close(void)
         if (fb_direct) {
             fb.pixels = fb_direct;
         }
+        need_full = 1;              /* the hmi may have drawn over the panel */
         if (opt_hmi) {
             hmi_signal(HMI_SIGSTOP);
         }
@@ -2251,6 +2379,7 @@ int main(int argc, char **argv)
                         fb.pixels = fb_direct;
                     }
                     layer_video = 0;
+                    need_full = 1;      /* the hmi may have drawn over the panel */
                     if (opt_hmi) {
                         hmi_signal(HMI_SIGSTOP);
                     }
@@ -2260,6 +2389,7 @@ int main(int argc, char **argv)
             if (hmi_video_ready && !hmi_buttons_busy()) {
                 hmi_video_pending = 0;
                 hmi_video_ready = 0;
+                need_full = 1;      /* the fresh layer has no picture on it */
                 jlog("rawplay: video layer back after the hmi window");
                 hmi_window_log_close();
             }
@@ -2335,8 +2465,7 @@ int main(int argc, char **argv)
         } else if (type == LR_BANDS) {
             long long t0 = now_us();
             int susp = video_suspended();
-            int bad = susp ? (skip_pad(LR_MSG - LR_HEADER) < 0 || discard((int)len) < 0)
-                           : read_bands(len) < 0;
+            int bad = susp ? skip_payload(len) : read_bands(len) < 0;
 
             if (bad) {
                 if (raw_usb_error()) {
@@ -2347,6 +2476,33 @@ int main(int argc, char **argv)
                     continue;
                 }
                 exit_reason = "link read failed in bands";
+                break;
+            }
+            rx_us += now_us() - t0;
+            rx_bytes += len;
+            last_rx_us = now_us();
+            frames++;
+            if (susp) {
+                superseded++;       /* an HMI window: received, not painted */
+                send_ack(seq, 2);
+            } else {
+                drawn++;
+                send_ack(seq, 1);
+            }
+        } else if (type == LR_DELTA) {
+            long long t0 = now_us();
+            int susp = video_suspended();
+            int bad = susp ? skip_payload(len) : read_delta(len) < 0;
+
+            if (bad) {
+                if (raw_usb_error()) {
+                    printf("rawplay: bulk-in error in delta, dropped update %u\n", seq);
+                    jlog("rawplay: bulk-in error in delta, dropped update %u", seq);
+                    send_ack(seq, 2);
+                    resync_stream();
+                    continue;
+                }
+                exit_reason = "link read failed in delta";
                 break;
             }
             rx_us += now_us() - t0;
@@ -2455,7 +2611,7 @@ int main(int argc, char **argv)
                 rxbuf[rxpos + 1] == LR_MAGIC1 &&
                 ((rxbuf[rxpos + 2] == LR_FRAME &&
                   rd32le(rxbuf + rxpos + 4) == (unsigned)expected_len) ||
-                 rxbuf[rxpos + 2] == LR_BANDS)) {
+                 rxbuf[rxpos + 2] == LR_BANDS || rxbuf[rxpos + 2] == LR_DELTA)) {
                 if (discard(len) < 0) {
                     printf("rawplay: bulk-in error while discarding, resyncing\n");
                     resync_stream();

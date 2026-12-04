@@ -312,6 +312,87 @@ def test_caps_bands():
           str((bands[-1][2], bands[-1][4][:4])) if bands else 'no bands')
 
 
+def apply_partial(frame, mtype, payload, width, height):
+    """rebuild the picture a BANDS/DELTA message describes, the same way the unit does."""
+    stride = width * 2
+    if mtype == 2:
+        return payload
+    out = bytearray(frame)
+    if mtype == 5:
+        count = struct.unpack_from('<H', payload, 0)[0]
+        off = 512
+        for i in range(count):
+            y, rows = struct.unpack_from('<HH', payload, 4 + i * 4)
+            n = rows * stride
+            out[y * stride:y * stride + n] = payload[off:off + n]
+            off += n
+        return bytes(out)
+    if mtype == 6:
+        count, = struct.unpack_from('<H', payload, 0)
+        off = 4
+        for _ in range(count):
+            y, x, n = struct.unpack_from('<HHH', payload, off)
+            off += 8
+            assert x % 2 == 0 and n % 2 == 0
+            out[y * stride + x * 2:y * stride + (x + n) * 2] = payload[off:off + n * 2]
+            off += n * 2
+        return bytes(out)
+    raise AssertionError(f'not a picture type {mtype}')
+
+
+def test_caps_delta():
+    print('changed-pixel caps (deterministic moving source)')
+    src = make_source()
+    sock = os.path.join(TMP, 'delta.sock')
+    unit = FakeUnit(sock, caps=3)
+    unit.start_server()
+    rc, out, err, timedout = run_c([sock, '--usb', '--file', src, '--fps', '10',
+                                    '--width', '64', '--height', '48', '--window', '0',
+                                    '--seconds', '2', '--no-bands'], timeout=15)
+    unit.stop()
+    pictures = [m for m in unit.messages if m[0] in (2, 5, 6)]
+    types = [m[0] for m in pictures]
+    check('caps delta run exited cleanly', rc == 0 and not timedout,
+          f'rc={rc} timedout={timedout} err={err[-200:]!r}')
+    check('first picture is raw, then delta updates',
+          2 in types and 6 in types and 5 not in types, str(types[:8]))
+    check('delta payloads fit the protocol bound',
+          all(m[2] <= 262144 and m[2] >= 4 for m in pictures if m[0] == 6))
+    frame = None
+    rebuilt = []
+    for mtype, seq, ln, ts, payload in pictures:
+        frame = apply_partial(frame, mtype, payload, 64, 48)
+        rebuilt.append(frame)
+    expected = reference_frames(src, 64, 48)
+    e, matched = 0, 0
+    for payload in rebuilt:
+        for _ in range(len(expected)):
+            hit = expected[e] == payload
+            e = (e + 1) % len(expected)
+            if hit:
+                matched += 1
+                break
+    check('every delta rebuilds the reference picture byte-for-byte',
+          matched == len(rebuilt), f'{matched}/{len(rebuilt)} matched')
+
+
+def test_caps_delta_static():
+    print('changed-pixel caps on a static card')
+    sock = os.path.join(TMP, 'dstatic.sock')
+    unit = FakeUnit(sock, caps=3)
+    unit.start_server()
+    rc, out, err, timedout = run_c([sock, '--test', '--width', '64', '--height', '48',
+                                    '--fps', '30', '--window', '2', '--seconds', '2',
+                                    '--no-bands'], timeout=10)
+    unit.stop()
+    deltas = [m for m in unit.messages if m[0] == 6]
+    check('a static card sends empty delta updates',
+          rc == 0 and not timedout and deltas and
+          all(m[2] >= 4 and m[2] % 512 == 0 and m[4][:2] == b'\x00\x00' and
+              not any(m[4]) for m in deltas),
+          f'rc={rc} deltas={[(m[2], m[4][:2]) for m in deltas[:3]]} err={err[-200:]!r}')
+
+
 def test_no_chunked():
     print('--no-chunked mode word')
     sock = os.path.join(TMP, 'nc.sock')
@@ -624,6 +705,8 @@ def main():
     test_gadget_bridge()
     test_protocol()
     test_caps_bands()
+    test_caps_delta()
+    test_caps_delta_static()
     test_no_chunked()
     test_hostile_li()
     test_reconnect()

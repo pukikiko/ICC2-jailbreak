@@ -24,6 +24,8 @@ int raw_usb_read(void *dst, int n, int timeout_ms);
  * device mapping), never a stack or static buffer. protocol headers, padding, MODE and
  * audio go through raw_usb_read's staging ring even while direct mode is selected. */
 int raw_usb_read_direct(void *dst, int n, int timeout_ms);
+/* dma-safe destination, caller-chosen request size; -2 when the stack refuses it */
+int raw_usb_read_dma(void *dst, int n, int timeout_ms, int chunk);
 
 /* 1 when the last read ended because nothing arrived inside its timeout, 0 for a dead
  * device. the caller tells "no video from the host" from "link read failed". */
@@ -49,8 +51,7 @@ int raw_usb_chunk(void);
  * as the transfer buffer. raw_usb_read_direct falls back to the staging ring by itself
  * if usbd_setup_bulk/usbd_io rejects the buffer, and raw_usb_direct() then reports 0. */
 void raw_usb_set_direct(int on);
-int raw_usb_direct(void);
-/* 1 once a completion came back short of its request and had to be compacted; the
+int raw_usb_direct(void);/* 1 once a completion came back short of its request and had to be compacted; the
  * benchmark prints this so a staged run is never mistaken for a zero-copy one. */
 int raw_usb_compacted(void);
 

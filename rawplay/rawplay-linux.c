@@ -1282,7 +1282,7 @@ static void send_ready(struct xport *x)
 {
     static const unsigned char m[3 + LI_CAPS_LEN] = {
         'L', 'I', LI_READY,
-        'L', 'I', LI_CAPS, LI_CAPS_VER, LR_CAP_BANDS, 0, 0, 0
+        'L', 'I', LI_CAPS, LI_CAPS_VER, LR_CAP_BANDS | LR_CAP_DELTA, 0, 0, 0
     };
 
     /* one bulk transfer: a 3-byte ready followed by an 8-byte caps in two writes made
@@ -1387,6 +1387,7 @@ struct run {
 };
 
 static unsigned char rx_audio[AUDIO_MAX_PAYLOAD];
+static unsigned char rx_delta[LR_DELTA_MAX];
 
 /* one buffered byte. 1 = in *c, 0 = the read quantum expired with no byte (the caller
  * keeps its partial header), -1 = the link is gone or the run was stopped. */
@@ -1451,10 +1452,13 @@ static int read_header(struct run *r, unsigned *type, unsigned *len,
             || (*type == LR_BANDS
                 && (r->expected == 0 || *len < LR_BAND_MAP
                     || *len > (unsigned)r->expected + LR_BAND_MAP))
+            || (*type == LR_DELTA
+                && (r->expected == 0 || *len < 4 || *len > LR_DELTA_MAX))
             || (*type == LR_AUDIO_CFG && *len != LR_AUDIO_CFG_LEN)
             || (*type == LR_AUDIO && *len != AUDIO_OUT_CHUNK_BYTES)
             || (*type != LR_MODE && *type != LR_FRAME && *type != LR_BANDS
-                && *type != LR_AUDIO_CFG && *type != LR_AUDIO)) {
+                && *type != LR_DELTA && *type != LR_AUDIO_CFG
+                && *type != LR_AUDIO)) {
             return 2;           /* not a header: keep scanning past it */
         }
         return 1;
@@ -1665,6 +1669,68 @@ static int read_bands(struct run *r, unsigned len, unsigned seq)
     return 0;
 }
 
+static int read_delta(struct run *r, unsigned len, unsigned seq)
+{
+    long long t0 = now_ms();
+    long long deadline = t0 + LINK_DEAD_MS;
+    unsigned count, i;
+    unsigned char *p, *end;
+    int pad;
+
+    if (len < 4 || len > sizeof rx_delta) {
+        return -1;
+    }
+    if (skip_pad(r, LR_MSG - LR_HDR) < 0) {
+        return -1;
+    }
+    if (xread_exact(r->xport, rx_delta, len, deadline) != 1) {
+        return -1;
+    }
+    pad = (int)((LR_MSG - (len % LR_MSG)) % LR_MSG);
+    if (pad && skip_pad(r, (size_t)pad) < 0) {
+        return -1;
+    }
+    count = (unsigned)rx_delta[0] | (unsigned)rx_delta[1] << 8;
+    if (count > LR_DELTA_MAX_SEGS) {
+        return -1;
+    }
+    p = rx_delta + 4;
+    end = rx_delta + len;
+    for (i = 0; i < count; i++) {
+        unsigned y, x, n;
+
+        if ((size_t)(end - p) < LR_DELTA_SEG_HDR) {
+            return -1;
+        }
+        y = (unsigned)p[0] | (unsigned)p[1] << 8;
+        x = (unsigned)p[2] | (unsigned)p[3] << 8;
+        n = (unsigned)p[4] | (unsigned)p[5] << 8;
+        p += LR_DELTA_SEG_HDR;
+        if (!n || (n & 1) || (x & 1) || y >= (unsigned)r->fh ||
+            x + n > (unsigned)r->fw || (size_t)(end - p) < (size_t)n * 2) {
+            return -1;
+        }
+        memcpy(r->frame + (size_t)y * r->stride + (size_t)x * 2, p, (size_t)n * 2);
+        p += n * 2;
+    }
+    while (p < end) {
+        if (*p++) {
+            return -1;          /* only the maxpacket padding may follow the segments */
+        }
+    }
+    r->rx_us += (unsigned long long)(now_ms() - t0) * 1000;
+    r->rx_kb += len / 1024;
+    r->last_rx = now_ms();
+    r->frames++;
+    view_show(r->view, r->frame, r->stride);
+    r->drawn++;
+    send_ack(r->xport, seq, 1);
+    if (r->cfg->dump) {
+        dump_ppm(r->cfg->dump, r->drawn, r->frame, r->fw, r->fh);
+    }
+    return 0;
+}
+
 static void stats_line(struct run *r, int final)
 {
     double el = (now_ms() - r->t_start) / 1000.0;
@@ -1783,6 +1849,14 @@ static int run_session(struct run *r)
                     return r->xport->conn_lost ? 0 : 1;
                 }
                 r->exit_reason = "link read failed in bands";
+                return 1;
+            }
+        } else if (type == LR_DELTA) {
+            if (read_delta(r, len, seq) < 0) {
+                if (r->xport->conn_lost || r->xport->dead || g_stop) {
+                    return r->xport->conn_lost ? 0 : 1;
+                }
+                r->exit_reason = "link read failed in delta";
                 return 1;
             }
         } else {

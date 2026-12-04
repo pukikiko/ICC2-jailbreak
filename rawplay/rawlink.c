@@ -333,7 +333,7 @@ struct cfg {
     const char *audio_in, *audio_out, *audio_cmd;
     int usb, use_test, use_motion, no_chunked, no_inject, stats, flip;
     int audio, audio_test;
-    int no_bands;
+    int no_bands, no_delta;
     int width, height, fps, window;
     double seconds;
     char stick[PATH_MAX], sock[PATH_MAX], name[64], udc[64], ffs[PATH_MAX];
@@ -383,7 +383,7 @@ static const char *stream_usage(void)
     return "usage: rawlink stream PATH [--usb] [--wayland W|--test|--motion|--file F]\n"
            "       [--width N] [--height N] [--fps N] [--window N] [--seconds S]\n"
            "       [--events FILE] [--stats] [--no-inject] [--no-chunked] [--flip]\n"
-           "       [--no-bands]\n"
+           "       [--no-bands] [--no-delta]\n"
            "       [--audio] [--audio-test] [--audio-in FIFO|--audio-cmd CMD] [--audio-out FIFO]\n";
 }
 
@@ -400,7 +400,7 @@ static const char *run_usage(void)
            "       [--wayland W|--file F|--test|--motion] [--width N] [--height N]\n"
            "       [--fps N] [--window N] [--seconds S] [--events FILE] [--stats]\n"
            "       [--no-inject] [--no-chunked] [--flip] [--dry-run] [--dump-descriptors]\n"
-           "       [--no-bands]\n"
+           "       [--no-bands] [--no-delta]\n"
            "       [--audio] [--audio-test] [--audio-in FIFO|--audio-cmd CMD] [--audio-out FIFO]\n";
 }
 
@@ -877,6 +877,10 @@ static void window_reset(struct stream *s, const char *why, unsigned seq)
     s->lat_floor = s->seq;
     sent_clear(s);
     lat_reset(s);
+    if (s->tx) {
+        tx_free(s->tx);         /* a half-written message belongs to the old reader */
+        s->tx = NULL;
+    }
     txq_clear(s);
     aq_clear(s);
     s->force_full = 1;
@@ -977,7 +981,8 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
 
         if (ver == LI_CAPS_VER && flags != s->caps) {
             s->caps = flags;
-            slogf("rawstream: unit caps%s", (flags & LR_CAP_BANDS) ? " bands" : "");
+            slogf("rawstream: unit caps%s%s", (flags & LR_CAP_BANDS) ? " bands" : "",
+                  (flags & LR_CAP_DELTA) ? " delta" : "");
         }
         return;
     }
@@ -1021,6 +1026,15 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
             double t0;
             int bands = 0;
 
+            if (m[7] & 4) {
+                /* the unit lost the picture (a fresh overlay surface after an hmi
+                 * window): the diff base is invalid until a whole frame lands. queued
+                 * partials were built against the old base, so drop them now; the one
+                 * message already on the wire is allowed to finish. */
+                s->force_full = 1;
+                s->base_valid = 0;
+                txq_clear(s);
+            }
             if (sent_take(s, rseq, &t0, &bands)) {
                 if (m[7] & 1) {
                     double lat = (now - t0) * 1000.0;
@@ -1112,22 +1126,44 @@ struct band {
     unsigned y, rows;
 };
 
-/* scan the current picture against the last sent one and coalesce changed rows into
- * packet-aligned runs. a gap of up to two rows is cheaper to carry than another map
- * entry. returns the payload bytes (map + pixels), or 0 when nothing changed. fills the
- * run list only when it fits in BAND_ACTIVE_MAX. */
-static unsigned band_scan(struct stream *s, struct band *list, unsigned *count)
+#define DELTA_GAP_PIXELS 8
+
+/* every LR message is a maxpacket-aligned header plus its payload padded to the next
+ * maxpacket, so this is the number of bytes one message owns on the wire. */
+static unsigned msg_wire(unsigned payload)
+{
+    unsigned wire = MSG_HDR + payload;
+
+    return wire + (MSG_HDR - (wire % MSG_HDR)) % MSG_HDR;
+}
+
+/* mark which rows differ from the last sent picture. both changed-row and delta encoding
+ * start from this one row pass; delta then compares only the rows that changed. */
+static unsigned row_diff(struct stream *s)
+{
+    unsigned char *changed = s->changed_rows;
+    unsigned h = (unsigned)(s->frame_len / (s->cfg->width * 2));
+    unsigned stride = (unsigned)s->cfg->width * 2;
+    unsigned y, n = 0;
+
+    for (y = 0; y < h; y++) {
+        changed[y] = memcmp(s->pending + MSG_HDR + (size_t)y * stride,
+                            s->prev + MSG_HDR + (size_t)y * stride, stride) != 0;
+        n += changed[y];
+    }
+    return n;
+}
+
+/* coalesce the changed rows into packet-aligned runs. a gap of up to two rows is cheaper
+ * to carry than another map entry. returns the payload bytes (map + pixels), or 0 when
+ * nothing changed or the picture is too fragmented; *count tells which. */
+static unsigned band_runs(struct stream *s, struct band *list, unsigned *count)
 {
     unsigned char *changed = s->changed_rows;
     unsigned h = (unsigned)(s->frame_len / (s->cfg->width * 2));
     unsigned stride = (unsigned)s->cfg->width * 2;
     unsigned y = 0, n = 0, total = 0;
 
-    for (y = 0; y < h; y++) {
-        changed[y] = memcmp(s->pending + MSG_HDR + (size_t)y * stride,
-                            s->prev + MSG_HDR + (size_t)y * stride, stride) != 0;
-    }
-    y = 0;
     while (y < h) {
         unsigned start, last, end;
 
@@ -1210,7 +1246,109 @@ static unsigned band_build(struct stream *s, const struct band *list, unsigned c
     return wire + pad;
 }
 
-static void video_push(struct stream *s, unsigned char *data, unsigned len, int bands)
+/* build changed-pixel runs against the previous picture. the unit copies each run into
+ * its scanout row, so a picture that moved a few regions costs a few KB instead of a
+ * whole 768 KB frame. runs are found two pixels at a time (a 32-bit word) because that is
+ * the unit's copy unit too, and short unchanged gaps are folded into a run (the run header
+ * is eight bytes, the gap is cheaper to carry). returns the payload bytes, or
+ * LR_DELTA_MAX + 1 when the encoding does not fit the unit's scratch buffer. */
+static unsigned delta_build(struct stream *s, unsigned *segs)
+{
+    unsigned char *out = s->sendbuf + MSG_HDR;
+    unsigned char *p = out + 4;
+    unsigned char *prev = s->prev + MSG_HDR;
+    unsigned char *cur = s->pending + MSG_HDR;
+    unsigned char *changed = s->changed_rows;
+    unsigned h = (unsigned)(s->frame_len / (s->cfg->width * 2));
+    unsigned w = (unsigned)s->cfg->width;
+    unsigned stride = w * 2;
+    unsigned count = 0, bytes = 4;
+    unsigned y;
+
+    if (w < 2 || (w & 1)) {
+        return LR_DELTA_MAX + 1;    /* the run format is two-pixel words */
+    }
+    for (y = 0; y < h; y++) {
+        const unsigned *a, *b;
+        unsigned x = 0;
+
+        if (!changed[y]) {
+            continue;
+        }
+        a = (const unsigned *)(prev + (size_t)y * stride);
+        b = (const unsigned *)(cur + (size_t)y * stride);
+        while (x < w / 2) {
+            unsigned start, last, end;
+
+            while (x < w / 2 && a[x] == b[x]) {
+                x++;
+            }
+            if (x >= w / 2) {
+                break;
+            }
+            start = last = x++;
+            while (x < w / 2) {
+                if (a[x] != b[x]) {
+                    last = x++;
+                    continue;
+                }
+                {
+                    unsigned j = x;
+
+                    while (j < w / 2 && a[j] == b[j] &&
+                           j - x < DELTA_GAP_PIXELS / 2) {
+                        j++;
+                    }
+                    if (j < w / 2 && a[j] != b[j]) {
+                        x = j;
+                        continue;
+                    }
+                }
+                break;
+            }
+            end = last + 1;
+            if (count == LR_DELTA_MAX_SEGS ||
+                bytes + LR_DELTA_SEG_HDR + (end - start) * 4 > LR_DELTA_MAX) {
+                return LR_DELTA_MAX + 1;
+            }
+            p[0] = (unsigned char)y;
+            p[1] = (unsigned char)(y >> 8);
+            p[2] = (unsigned char)(start * 2);
+            p[3] = (unsigned char)((start * 2) >> 8);
+            p[4] = (unsigned char)((end - start) * 2);
+            p[5] = (unsigned char)(((end - start) * 2) >> 8);
+            p[6] = p[7] = 0;
+            memcpy(p + LR_DELTA_SEG_HDR, b + start, (size_t)(end - start) * 4);
+            p += LR_DELTA_SEG_HDR + (end - start) * 4;
+            bytes += LR_DELTA_SEG_HDR + (end - start) * 4;
+            count++;
+            x = end;
+        }
+    }
+    out[0] = (unsigned char)count;
+    out[1] = (unsigned char)(count >> 8);
+    out[2] = 0;
+    out[3] = 0;
+    {
+        /* a whole number of maxpackets, so the unit reads the payload as one request
+         * instead of a bulk request plus a sub-packet tail: on the usb stack each
+         * request costs about a millisecond of turnaround, and a delta message is small
+         * enough that the tail would be a third of its cost. */
+        unsigned pad = (MSG_HDR - (bytes % MSG_HDR)) % MSG_HDR;
+
+        if (bytes + pad > LR_DELTA_MAX) {
+            return LR_DELTA_MAX + 1;
+        }
+        if (pad) {
+            memset(p, 0, pad);
+            bytes += pad;
+        }
+    }
+    *segs = count;
+    return bytes;
+}
+
+static void video_push(struct stream *s, unsigned char *data, unsigned len, int partial)
 {
     struct txmsg *m = malloc(sizeof *m);
 
@@ -1226,7 +1364,7 @@ static void video_push(struct stream *s, unsigned char *data, unsigned len, int 
     m->owned = 0;
     m->heap = 1;
     m->advance_base = 1;
-    m->bands = bands;
+    m->bands = partial;
     m->next = NULL;
     txq_push(s, m);
     s->seq++;
@@ -1234,52 +1372,75 @@ static void video_push(struct stream *s, unsigned char *data, unsigned len, int 
     s->total_bytes += len > MSG_HDR ? len - MSG_HDR : len;
 }
 
-/* pick the cheapest correct wire form for one captured picture: changed rows (zero-copy
- * on the unit) or the raw frame. the choice only uses encodings the unit advertised in
- * LI_CAPS. */
+/* pick the cheapest correct wire form for one captured picture: raw, changed rows
+ * (zero-copy dma on the unit) or changed pixel runs (a scatter decode). both partial
+ * encodings are only used when the unit advertised them in LI_CAPS, and only when they
+ * save enough wire to be worth their unit-side work. */
 static int queue_video(struct stream *s, const unsigned char *payload)
 {
     struct band list[LR_BAND_MAX];
-    unsigned count = 0, band_payload = 0, band_wire = 0;
-    unsigned raw_wire = MSG_HDR + (unsigned)s->frame_len;
-    int can_bands = (s->caps & LR_CAP_BANDS) && s->base_valid && !s->force_full
-                    && !s->cfg->no_bands;
-    int full = 1;
+    unsigned count = 0;
+    unsigned band_payload = 0, band_wire = 0;
+    unsigned delta_payload = 0, delta_wire = 0, delta_segs = 0;
+    unsigned raw_wire = msg_wire((unsigned)s->frame_len);
+    int caps = s->caps & (LR_CAP_BANDS | LR_CAP_DELTA);
+    int can = caps && s->base_valid && !s->force_full;
+    int band_ok = 0, delta_ok = 0;
+    int full = 1, pick = 0;
 
     (void)payload;
     if (s->frames - s->last_full_seq >= 120) {
         s->force_full = 1;      /* periodic clean picture: repairs a missed stale update */
-        can_bands = 0;
+        can = 0;
     }
-    if (can_bands) {
-        band_payload = band_scan(s, list, &count);
-        if (band_payload == 0) {
-            if (count > BAND_ACTIVE_MAX) {
-                can_bands = 0;  /* too fragmented: use a whole picture */
-            } else {
-                /* an unchanged picture still gets one empty map packet: it costs 1 KB
-                 * and keeps the frame/ack cadence (and the latency sample) alive while
-                 * a test card or a parked menu is static. */
-                s->same_src++;
-                band_payload = LR_BAND_MAP;
+    if (can) {
+        (void)row_diff(s);
+        if ((s->caps & LR_CAP_BANDS) && !s->cfg->no_bands) {
+            band_payload = band_runs(s, list, &count);
+            if (count <= BAND_ACTIVE_MAX) {
+                band_ok = 1;
+                if (count == 0) {
+                    /* an unchanged picture still gets one empty map packet: it costs
+                     * 1 KB and keeps the frame/ack cadence (and the latency sample)
+                     * alive while a test card or a parked menu is static. */
+                    s->same_src++;
+                    band_payload = LR_BAND_MAP;
+                }
+                band_wire = msg_wire(band_payload);
             }
         }
-        if (can_bands) {
-            band_wire = MSG_HDR + band_payload;
-            band_wire += (MSG_HDR - (band_wire % MSG_HDR)) % MSG_HDR;
-            /* a changed-row message costs one guest wakeup per run, while a whole
-             * picture is only three 256 KB urbs. require half the wire bytes before
-             * turning the frame path into up to eight smaller direct urbs; full-screen
-             * video stays on the three-urb path, static UI still wins by a lot. */
-            if (band_wire + raw_wire / 2 >= raw_wire) {
-                can_bands = 0;
+        if ((s->caps & LR_CAP_DELTA) && !s->cfg->no_delta) {
+            delta_payload = delta_build(s, &delta_segs);
+            delta_ok = delta_payload <= LR_DELTA_MAX;
+            if (delta_ok) {
+                delta_wire = msg_wire(delta_payload);
             }
         }
+        if (band_ok && (!delta_ok || band_wire <= delta_wire + delta_wire / 4)) {
+            /* changed rows are zero-copy on the unit: only pay for a scatter decode when
+             * it saves at least a quarter of the wire bytes again */
+            pick = 1;
+        } else if (delta_ok && delta_wire + raw_wire / 8 < raw_wire) {
+            pick = 2;
+        } else if (band_ok && band_wire + raw_wire / 8 < raw_wire) {
+            pick = 1;
+        }
     }
-    if (can_bands && band_wire) {
+    if (pick == 1) {
         unsigned len = band_build(s, list, count);
 
         video_push(s, s->sendbuf, len, 1);
+        full = 0;
+    } else if (pick == 2) {
+        unsigned wire = MSG_HDR + delta_payload;
+        unsigned pad = (MSG_HDR - (wire % MSG_HDR)) % MSG_HDR;
+
+        build_hdr(s->sendbuf, LR_DELTA, delta_payload, s->seq, now_ms());
+        memset(s->sendbuf + LR_HDR, 0, MSG_HDR - LR_HDR);
+        if (pad) {
+            memset(s->sendbuf + wire, 0, pad);
+        }
+        video_push(s, s->sendbuf, wire + pad, 1);
         full = 0;
     } else {
         unsigned char *msg = s->pending;
@@ -1719,6 +1880,15 @@ static int try_connect(struct outlink *o, const char *path)
         return -1;
     }
     set_nonblock(fd);
+    {
+        /* a whole delta/band message must reach the kernel in one write, or the unit
+         * sees the header first and then waits for the rest, paying a usb round trip for
+         * a message that should have arrived whole. the default unix socket buffer can be
+         * smaller than one padded frame. */
+        int sz = 4 * 1024 * 1024;
+
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+    }
     o->fd = fd;
     o->announced_down = 0;
     return 0;
@@ -2334,7 +2504,7 @@ static int stream_init(struct stream *s, struct cfg *c)
         slogf("rawstream: window %d clamped to 64", s->window);
         s->window = 64;
     }
-    s->sendcap = MSG_HDR + (size_t)s->frame_len + LR_BAND_MAP + 4096;
+    s->sendcap = MSG_HDR + (size_t)s->frame_len + LR_DELTA_MAX + LR_BAND_MAP + 4096;
     s->pending = malloc(MSG_HDR + (size_t)s->frame_len);
     s->prev = malloc(MSG_HDR + (size_t)s->frame_len);
     s->dropbuf = malloc((size_t)s->frame_len);
@@ -3818,6 +3988,8 @@ static int parse_args(int argc, char **argv, struct cfg *c, int allow_gadget)
             c->flip = 1;
         } else if (!strcmp(argv[i], "--no-bands")) {
             c->no_bands = 1;
+        } else if (!strcmp(argv[i], "--no-delta")) {
+            c->no_delta = 1;
         } else if (!strcmp(argv[i], "--audio")) {
             c->audio = 1;
         } else if (!strcmp(argv[i], "--audio-test")) {

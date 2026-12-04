@@ -52,6 +52,7 @@ static volatile uint32_t rx_status[RAW_URBS], rx_len[RAW_URBS], out_status, out_
 static volatile int rx_gen[RAW_URBS];
 static unsigned char *rx_buf[RAW_URBS];
 static int rx_start[RAW_URBS];
+static int rx_want[RAW_URBS];
 static int rx_head, rx_tail, rx_inflight;
 static volatile int rx_error;   /* a completion came back with a transfer error */
 static int rx_busy[RAW_URBS];   /* submitted and not yet consumed */
@@ -411,6 +412,7 @@ static int submit_in(int slot, void *buf, int want, int start)
 
     rx_buf[slot] = buf;
     rx_start[slot] = start;
+    rx_want[slot] = want;
     rx_done[slot] = 0;
     rx_drop[slot] = 0;
     rx_epoch[slot] = cur_epoch;
@@ -517,14 +519,14 @@ static int wait_head(int timeout_ms)
     }
 }
 
-static int read_direct(void *dst, int n, int timeout_ms)
+static int read_direct(void *dst, int n, int timeout_ms, int chunk)
 {
     int done = 0, submitted = 0;
 
     cur_epoch++;
     while (done < n) {
         while (rx_inflight < RAW_URBS && submitted < n) {
-            int want = n - submitted > raw_chunk ? raw_chunk : n - submitted;
+            int want = n - submitted > chunk ? chunk : n - submitted;
 
             if (submit_in(rx_tail, (char *)dst + submitted, want, submitted) != 0) {
                 /* with nothing in flight yet this is the stack refusing a caller
@@ -560,6 +562,13 @@ static int read_direct(void *dst, int n, int timeout_ms)
                 return -1;
             }
             if (len > 0) {
+                if (len < rx_want[slot]) {
+                    /* a short completion means the request's tail was not transferred:
+                     * the next request continues the stream where these bytes stopped, so
+                     * the amount we have asked the link for shrinks by the shortfall. the
+                     * later offsets are compacted down below. */
+                    submitted -= rx_want[slot] - len;
+                }
                 if (rx_start[slot] != done) {
                     memmove((char *)dst + done, rx_buf[slot], len);
                     compacted = 1;
@@ -627,7 +636,7 @@ static int raw_usb_read_mode(void *dst, int n, int timeout_ms, int allow_direct)
         int r;
 
         if (allow_direct && direct_mode && !direct_broken) {
-            r = read_direct((char *)dst + got, n - got, timeout_ms);
+            r = read_direct((char *)dst + got, n - got, timeout_ms, raw_chunk);
             if (r == -2) {
                 direct_broken = 1;
                 continue;
@@ -655,6 +664,32 @@ int raw_usb_read(void *dst, int n, int timeout_ms)
 int raw_usb_read_direct(void *dst, int n, int timeout_ms)
 {
     return raw_usb_read_mode(dst, n, timeout_ms, 1);
+}
+
+/* read into a dma-safe buffer with a caller-chosen request size, even when the video
+ * path is staged. a changed-pixel payload is small; this avoids the staging copy and lets
+ * several maxpacket requests be in flight for one message. -2 means the stack refused
+ * the buffer; the caller falls back to raw_usb_read(). */
+int raw_usb_read_dma(void *dst, int n, int timeout_ms, int chunk)
+{
+    int got = 0;
+
+    if (chunk < 512) {
+        chunk = 512;
+    }
+    chunk &= ~511;
+    while (got < n && !dead) {
+        int r = read_direct((char *)dst + got, n - got, timeout_ms, chunk);
+
+        if (r == -2) {
+            return -2;
+        }
+        if (r < 0) {
+            return -1;
+        }
+        got += r;
+    }
+    return dead ? -1 : got;
 }
 
 int raw_usb_quiet(void)

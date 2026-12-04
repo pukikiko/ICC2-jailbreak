@@ -15,7 +15,7 @@
 # box moving along y=80). latency is the host's send timestamp to the guest's displayed
 # ack. under --icount the guest clock is instruction time, so fps/ms are the guest's own
 # numbers, not wall clock.
-import argparse, functools, json, os, re, subprocess, sys, threading, time
+import argparse, functools, json, os, re, select, socket, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -51,6 +51,152 @@ TOTALS_RAW = re.compile(r'rawplay: (\d+) frames, (\d+) drawn, (\d+) stale, (\d+)
                         r'(\d+) ms \(([\d.]+) fps, ([\d.]+) ms/frame\), (direct|staged)')
 AUDIO_STATS = re.compile(r'audio (\d+) chunks/(\d+) kb \((\d+) dropped\), '
                          r'mic (\d+) chunks/(\d+) kb')
+
+
+
+class LinkLimit(threading.Thread):
+    """a unix-socket relay with a bandwidth cap downstream (rawlink -> qemu).
+
+    qemu's usb-livi has no wire cost, so the raw path can hit hundreds of frames a
+    second in the emulator while a real high-speed link tops out around 35-45 MB/s.
+    --link-mb inserts this relay to make the emulator pay that wire time: the
+    downstream direction is token-bucketed, the upstream acks/touch are untouched.
+    """
+
+    def __init__(self, target, listen, mbps):
+        super().__init__(daemon=True)
+        self.target = target
+        self.listen = listen
+        self.rate = max(0.0, mbps) * 1000.0 * 1000.0
+        self.stop_flag = threading.Event()
+        self.ready = threading.Event()
+        self.srv = None
+        self.conn = None
+
+    def stop(self):
+        self.stop_flag.set()
+        for s in (self.conn, self.srv):
+            try:
+                s.close()
+            except (AttributeError, OSError):
+                pass
+        self.join(timeout=3)
+        try:
+            os.unlink(self.listen)
+        except OSError:
+            pass
+
+    def run(self):
+        q = None
+        while q is None and not self.stop_flag.is_set():
+            try:
+                q = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                q.connect(self.target)
+            except OSError:
+                try:
+                    q.close()
+                except (AttributeError, OSError):
+                    pass
+                q = None
+                time.sleep(0.2)
+        if q is None:
+            return
+        q.setblocking(False)
+        try:
+            os.unlink(self.listen)
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.listen)
+        srv.listen(1)
+        srv.settimeout(0.2)
+        self.srv = srv
+        self.ready.set()
+        c = None
+        while c is None and not self.stop_flag.is_set():
+            try:
+                c, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                q.close()
+                return
+        if c is None:
+            q.close()
+            return
+        self.conn = c
+        c.setblocking(False)
+        down = bytearray()
+        up = bytearray()
+        burst = 262144.0
+        tokens = burst
+        last = time.monotonic()
+        while not self.stop_flag.is_set():
+            now = time.monotonic()
+            tokens = min(burst, tokens + self.rate * (now - last))
+            last = now
+            rlist = [q]
+            wlist = []
+            if len(down) < 262144:
+                rlist.append(c)
+            if down and tokens >= 512:
+                wlist.append(q)
+            if up:
+                wlist.append(c)
+            if not rlist and not wlist:
+                time.sleep(0.001)
+                continue
+            try:
+                r, w, _ = select.select(rlist, wlist, [], 0.005)
+            except (OSError, ValueError):
+                break
+            if c in r:
+                while len(down) < 262144:
+                    try:
+                        data = c.recv(65536)
+                    except BlockingIOError:
+                        break
+                    if data == b'':
+                        self.stop_flag.set()
+                        break
+                    if not data:
+                        break
+                    down += data
+            if q in r:
+                while len(up) < 262144:
+                    try:
+                        data = q.recv(65536)
+                    except BlockingIOError:
+                        break
+                    if data == b'':
+                        self.stop_flag.set()
+                        break
+                    if not data:
+                        break
+                    up += data
+            while q in w and down and tokens >= 512:
+                n = min(len(down), int(tokens), 65536)
+                try:
+                    n = q.send(down[:n])
+                except BlockingIOError:
+                    break
+                if n <= 0:
+                    break
+                del down[:n]
+                tokens -= n
+            while c in w and up:
+                try:
+                    n = c.send(up)
+                except BlockingIOError:
+                    break
+                if n <= 0:
+                    break
+                del up[:n]
+        for s in (c, q, srv):
+            try:
+                s.close()
+            except OSError:
+                pass
 
 
 def blue_at(path):
@@ -134,6 +280,8 @@ def main():
                     help='unacked frames the host keeps in flight (default 2)')
     ap.add_argument('--no-bands', action='store_true',
                     help='disable changed-row updates (raw whole frames only)')
+    ap.add_argument('--no-delta', action='store_true',
+                    help='disable changed-pixel updates (changed rows/raw frames only)')
     ap.add_argument('--audio', action='store_true',
                     help='exercise the audio path too: qemu captures the codec output and '
                          'rawlink sends its test tone and records the microphone')
@@ -163,6 +311,9 @@ def main():
                          'mp4 (the capture costs the emulator some time, so the numbers '
                          'printed by this run are not the reference ones)')
     ap.add_argument('--video-fps', type=int, default=30, help='mp4 playback rate')
+    ap.add_argument('--link-mb', type=float, default=0.0,
+                    help='cap the emulated usb link at this many MB/s downstream '
+                         '(0 = qemu has no wire cost; 30-40 models a real high-speed port)')
     ap.add_argument('--rawplay', metavar='PATH',
                     default=os.path.join(REPO, 'out', 'rawplay'),
                     help='unit binary to upload as /tmp/rawplay, for benching another build')
@@ -492,10 +643,25 @@ def main():
         if not os.path.exists(sender):
             print(f'bench: {sender} not built (make -C rawplay rawlink)')
             return None
-        stream_cmd = [sender, 'stream', USB_SOCKET, '--usb', '--events', events, '--stats',
+        relay = None
+        stream_sock = USB_SOCKET
+        if args.link_mb > 0:
+            link = f'{OUT}/bench-link.{os.getpid()}.sock'
+            relay = LinkLimit(USB_SOCKET, link, args.link_mb)
+            relay.start()
+            if relay.ready.wait(5.0):
+                stream_sock = link
+                print(f'bench: emulated link capped at {args.link_mb:g} MB/s')
+            else:
+                relay.stop()
+                relay = None
+                print('bench: link relay could not reach the gadget, using it directly')
+        stream_cmd = [sender, 'stream', stream_sock, '--usb', '--events', events, '--stats',
                       '--seconds', str(deadline_scale), '--window', str(args.window)]
         if args.no_bands:
             stream_cmd.append('--no-bands')
+        if args.no_delta:
+            stream_cmd.append('--no-delta')
         if args.audio:
             mic = f'{OUT}/bench-mic-{kind}.raw'
             for stale in (mic,):
@@ -586,6 +752,8 @@ def main():
             except ProcessLookupError:
                 pass
             stream.wait()
+        if relay:
+            relay.stop()
         text = guest_text()
         res = {'wall': wall, 'kind': kind, 'events': events, 'streamlog': streamlog,
                'shot': shot if os.path.exists(shot) else None, 'clicks': clicks,

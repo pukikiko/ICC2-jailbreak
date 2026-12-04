@@ -20,8 +20,11 @@
 #define LR_AUDIO_CFG       3
 #define LR_AUDIO           4
 /* optional video encodings, only used after the unit advertises the matching LI_CAPS
- * bit. BANDS carries changed row runs as raw rgb565 straight into the scanout buffer. */
+ * bit. BANDS carries changed row runs as raw rgb565 straight into the scanout buffer;
+ * DELTA carries changed pixel runs against the previous picture and is decoded into the
+ * same buffer on the unit. */
 #define LR_BANDS           5
+#define LR_DELTA           6
 
 /* LI types: touch 1, knob 2, button 3, ready 5, raw ack 8 */
 #define LI_AUDIO_CFG       9
@@ -31,6 +34,7 @@
 /* LI_CAPS flags. the message is fixed-size so a host that does not know the type can
  * skip its two magic bytes and resync without ever mistaking the payload for a header. */
 #define LR_CAP_BANDS       0x01
+#define LR_CAP_DELTA       0x02
 #define LI_CAPS_LEN        8
 #define LI_CAPS_VER        1
 
@@ -40,6 +44,15 @@
 #define LR_BAND_MAP        512
 #define LR_BAND_MAX        64
 #define LR_BAND_ROW_ALIGN  8
+
+/* a DELTA payload is a u16 segment count, u16 zero, then count * { u16 y, u16 x,
+ * u16 pixels, u16 zero, rgb565 pixels }. each segment is copied into the scanout row at
+ * x. x and pixels are even so the unit can copy 32-bit words straight into the panel.
+ * the whole payload is bounded so the unit can hold it in its scratch buffer; a host
+ * that would exceed the bound sends a whole picture instead. */
+#define LR_DELTA_MAX       262144
+#define LR_DELTA_MAX_SEGS  8192
+#define LR_DELTA_SEG_HDR   8
 
 /* sample formats in the config messages */
 #define AUDIO_FMT_S16LE    1

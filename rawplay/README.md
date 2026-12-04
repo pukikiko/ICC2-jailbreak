@@ -170,19 +170,24 @@ adds:
 
 ```text
 'L','I', 8, seq(u32 LE), status(u8)     total 8 bytes
-status bit 0 = displayed, bit 1 = stale-dropped
+status bit 0 = displayed, bit 1 = stale-dropped, bit 2 = a full picture is needed
 ```
+
+Bit 2 covers a picture that nothing can be diffed against: after the HMI window the
+overlay helper attaches a fresh surface, so the host's last picture is not on the panel and
+the next update must be a whole frame.
 
 This single message carries both flow-control credit (any consumed frame) and the latency
 sample (displayed frames only). At 30 fps it costs 240 B/s.
 
-#### Changed-row pictures (2026-11)
+#### Changed-row and changed-pixel pictures (2026-11/12)
 
-One optional downstream encoding cuts the wire time without changing the panel format. A
-unit advertises it in `LI_CAPS` (type 11, 8 B: `magic,type,ver,flags,reserved[3]`, flags
-bit 0 = bands), sent next to every `LI_READY`. A host that does not know the type skips its
-two magic bytes and resyncs, and a unit that does not send it gets whole raw frames, so old
-hosts, old units and the frozen `test_rawlink.py` fixtures keep working.
+Two optional downstream encodings cut the wire time without changing the panel format. A
+unit advertises them in `LI_CAPS` (type 11, 8 B: `magic,type,ver,flags,reserved[3]`, flags
+bit 0 = bands, bit 1 = delta), sent next to every `LI_READY`. A host that does not know
+the type skips its two magic bytes and resyncs, and a unit that does not send it gets
+whole raw frames, so old hosts, old units and the frozen `test_rawlink.py` fixtures keep
+working.
 
 * **`LR_BANDS` (type 5)** carries only rows that changed since the last sent picture. The
   payload is one 512-byte map (`u16 count, u16 reserved`, then `count * {u16 y, u16 rows}`,
@@ -190,12 +195,25 @@ hosts, old units and the frozen `test_rawlink.py` fixtures keep working.
   rows, so every run is a whole number of maxpackets and each one DMAs straight into the
   scanout mapping at `y*stride`; an unchanged picture is an empty map (1024 B total) and
   still produces the normal frame/ack/latency sample.
-* The sender uses bands only when they save at least half the frame, so a fragmented
-  full-screen video stays on the three 256 KB URB path instead of turning into eight small
-  direct URBs. Bands are otherwise the default; `--no-bands` in `rawlink` turns them off
-  for an A/B. If a band update is acked stale, the sender forces a complete picture next;
-  a periodic full picture (every 120 updates) repairs anything a dropped update could have
-  left behind.
+* **`LR_DELTA` (type 6)** carries only the pixels that changed since the last sent picture,
+  for content that moves in small regions. The payload is `u16 count, u16 zero`, then
+  `count * {u16 y, u16 x, u16 pixels, u16 zero, rgb565 pixels}`. Runs are folded over
+  unchanged gaps of up to 8 pixels and every run has an even `x` and an even length, so the
+  unit copies whole 32-bit words straight into the scanout row at `x`. The payload is
+  zero-padded to a whole maxpacket itself, so it is one bulk-in request with none of the
+  sub-packet tail that used to cost a USB round trip per update. It is bounded to 256 KB;
+  a picture that would need more is sent whole instead.
+* The sender picks the cheapest correct form per captured picture: raw when both partial
+  encodings are fragmented or would save less than an eighth of the wire, bands when their
+  zero-copy DMA is within a quarter of delta's bytes, otherwise delta. `--no-bands` and
+  `--no-delta` in `rawlink` turn either off for an A/B. If a partial update is acked
+  stale, the sender forces a complete picture next; a periodic full picture (every 120
+  updates) repairs anything a dropped update could have left behind.
+* The unit decodes a delta run by run and acks only after every run is written, so the
+  latency sample still means "on the panel". On the appliance the whole
+  message is queued in the socket at once (a 4 MB `SO_SNDBUF`): a message split across two
+  socket writes made the unit read the header, wait for the rest, and pay a USB turnaround
+  for a message that should have completed in one request.
 
 #### Audio on the same wire
 
@@ -310,7 +328,10 @@ latency).
   u8/8000 capture is kept as a fallback for hardware that refuses the native format.
   `--no-audio` disables both directions even if the host offers them.
 * **Timing/acks**: each consumed frame sends `LI type 8` with the displayed/stale bit; the
-  host's latency sample is send-time → displayed-ack.
+  host's latency sample is send-time → displayed-ack. Bands DMA straight into the scanout
+  rows; a delta message is decoded run by run (32-bit copies into the uncached panel) and
+  only acked once every run is on the panel, so the sample still measures the display, not
+  just the transfer.
 * **Heartbeat and mode refresh**: a `ready` heartbeat goes out every second, and the host
   answers it with the MODE message, so a reader that starts or resyncs mid-stream is told
   the current geometry without a separate handshake.
@@ -412,10 +433,11 @@ handling).
   reverses the rows in the conversion. Pixman sessions never need it.
   The repo carries the vendored `weston-output-capture.xml` (`rawplay/protocol/`) and
   generates the client glue with `wayland-scanner` at build time.
-* Sends `MODE` at start (and again whenever a reader heartbeat arrives), then one `FRAME`
-  per captured frame with `--fps` pacing; a window of `--window 2` frames is kept unacked
-  (keeps one frame on the wire while one displays). Open loop `--window 0` is available
-  for the drop-stale test.
+* Sends `MODE` at start (and again whenever a reader heartbeat arrives), then one picture
+  message per captured frame with `--fps` pacing — a whole `FRAME`, an `LR_BANDS` row run
+  set, or an `LR_DELTA` pixel run set, whichever is cheapest for that picture. A window of
+  `--window 2` frames is kept unacked (keeps one frame on the wire while one displays).
+  Open loop `--window 0` is available for the drop-stale test.
 * Parses `LI` upstream: touch and the panel keys are injected into the host session
   through the `weston-touch` module's unix socket, so they are real `wl_touch`/wayland
   keyboard events with no X server and no XTest (`weston-touch.c` 'd/m/u/c' and 'k').
@@ -561,7 +583,16 @@ gadget's vendor interface.
   size (default 262144, min 512, max 1048576 — the staging ring slots stay 256 KB, so a
   larger urb only changes how the direct path splits a frame; one whole frame per urb was
   no faster than three 256 KB ones, and 16384 made no difference to the old real-car direct
-  stall).
+  stall). The same lever applies to small protocol payloads: at `--icount 2` a 64 KB URB
+  costs 9-12 ms/frame while 256 KB URBs cost ~2 ms, which is why a delta payload is padded
+  to whole maxpackets (one request) and never split into a sub-packet tail.
+* **A message split across two socket writes is two USB transfers.** qemu's chardev hands
+  the device whatever the socket read returned. If the unit sees the 512-byte header
+  first, it reads the header, then waits for the payload in a second bulk-in request; each
+  request has a fixed turnaround on this stack and the small message becomes tens of
+  milliseconds under icount. The sender therefore asks for a 4 MB `SO_SNDBUF` and queues a
+  whole delta/band message in one non-blocking write (`partial 0` in its stats). The
+  run-mode pipe is already 1 MB.
 * **The zero-copy path used to stall on real hardware after the first few frames.** The
   host's bulk-in reads stopped completing while the gadget's write blocked; `--urb 16384`
   stalled the same way, so it was not the urb size. The 2026-11 cause was that direct mode
@@ -734,6 +765,61 @@ motion plus `--audio-test` shows a ~64 ms maximum PCM gap; the unit's 80 ms star
 that rather than playing a gap. On the appliance, `rawlink` stats' `drops` and the unit's
 `under` counter (both printed) are the field check.
 
+#### Changed-pixel updates and whole-message writes (2026-12)
+
+The sender now picks the cheapest picture form per captured frame (raw, changed rows or
+changed pixels) and queues each message with one socket write; the unit keeps the raw
+zero-copy DMA path for complete pictures, decodes a delta run-by-run with 32-bit copies,
+and acks only after the runs are on the panel. A fresh overlay surface after an HMI window
+is signalled with ack status bit 2, so the host sends a whole picture next instead of
+diffing against a surface that no longer holds it. A 4 MB socket send buffer keeps one
+delta/band message from being split across two reads; that split was worth tens of
+milliseconds per frame under `--icount`.
+
+Same harness, one fresh boot per run, source `motion`, 10 guest seconds, one run per cell.
+"old" is the build at the start of this work, "new" is this one. Under `--icount` the
+guest clock and the wall clock diverge, so `frames` and guest fps move with how long the
+guest takes to reach its deadline; **wall fps is the delivered throughput**.
+
+| run | build | frames | wall fps | guest fps | ms/frame | latency avg / p95 / max | touch |
+|---|---|---:|---:|---:|---:|---|---:|
+| i2, 60 fps, direct | old | 922 | 51.9 | 92.1 | 2.0 | 4.9 / 5.4 / 388.8 ms | 57.0 ms |
+| i2, 60 fps, direct | new | 872 | 52.7 | 87.1 | 1.3 | 3.6 / 4.7 / 70.3 ms | 53.5 ms |
+| i2, 60 fps, staged | old | 929 | 52.0 | 92.9 | 3.8 | 9.0 / 11.7 / 181.6 ms | 54.9 ms |
+| i2, 60 fps, staged | new | 900 | 53.0 | 89.9 | 1.2 | 3.3 / 4.3 / 23.1 ms | 53.6 ms |
+| i2, 240 fps, direct | old | 4739 | 196.5 | 473.9 | 1.5 | 5.4 / 9.4 / 83.9 ms | 80.6 ms |
+| i2, 240 fps, direct | new | 3849 | 210.4 | 384.8 | 0.8 | 2.9 / 4.0 / 42.4 ms | 68.0 ms |
+| i3, 60 fps, direct | old | 522 | 53.4 | 52.1 | 1.7 | 3.3 / 4.1 / 21.7 ms | 30.5 ms |
+| i3, 60 fps, direct | new | 447 | 48.9 | 44.6 | 2.1 | 3.7 / 5.9 / 176.6 ms | 32.2 ms |
+| i3, 240 fps, direct | old | 2847 | 210.6 | 284.6 | 1.7 | 3.3 / 5.0 / 126.4 ms | 48.1 ms |
+| i3, 240 fps, direct | new | 2042 | 204.3 | 204.2 | 1.8 | 2.4 / 3.1 / 46.5 ms | 33.5 ms |
+
+The 240 fps rows are a stress test far above the panel's rate: the emulator's gadget has
+no wire cost, so the raw path is not bandwidth limited there. The new path still raises
+delivered throughput (210.4 vs 196.5 wall fps) and cuts latency, but the bigger win is at
+the panel's rate. The i3/60 direct row is the one case where the scatter decode costs more
+guest time than the raw DMA it replaces (1.7 vs 2.1 ms/frame); see the wire-capped row
+below, which is the real-car case.
+
+The emulator's `usb-livi` has no wire cost, while a real high-speed port carries about
+35-45 MB/s. `bench.py --link-mb 30` puts a 30 MB/s token bucket between `rawlink` and qemu
+(same boots and source, upstream untouched), which is the fair A/B for the car:
+
+| run | build | frames | wall fps | guest fps | ms/frame | latency avg / p95 / max | touch | wire |
+|---|---|---:|---:|---:|---:|---|---:|---:|
+| i2, 60 fps, 30 MB/s | old | 581 | 34.6 | 58.1 | 16.0 | 16.4 / 22.6 / 68.6 ms | 53.6 ms | 26.6 MB/s |
+| i2, 60 fps, 30 MB/s | new | 878 | 53.0 | 87.7 | 1.2 | 3.8 / 5.4 / 74.9 ms | 52.8 ms | 3.7 MB/s |
+| i3, 60 fps, 30 MB/s | old | 302 | 31.7 | 30.1 | 29.2 | 17.5 / 22.1 / 345.9 ms | 32.4 ms | 26.8 MB/s |
+| i3, 60 fps, 30 MB/s | new | 478 | 52.5 | 47.7 | 2.3 | 2.9 / 6.0 / 37.6 ms | 31.8 ms | 3.7 MB/s |
+
+At the same wire cap the old raw stream settles at 34.6 fps (it cannot carry 768 512-byte
+frames at 60 fps through 30 MB/s), while the delta stream uses 3.7 MB/s, stays
+source-limited at 53.0 fps and cuts latency by 4.3x. At icount 3, the conservative
+stand-in for the real 532 MHz arm11, the gap is 31.7 vs 52.5 fps (+66%) and 17.5 vs
+2.9 ms. That is the case the real unit is in. The appliance runs the panel's 24 fps
+capture; at 60 fps the raw stream alone would need 46 MB/s, so the delta path is what
+makes a 60 fps panel rate possible at all.
+
 ### Direct zero-copy on the real car (2026-11)
 
 The table below used `--acm-mode -1`; the current default is `--acm-mode 9` (USB).
@@ -818,10 +904,10 @@ cache/sdram stalls qemu does not model.
 * Unit code: `make out/rawplay`.
 * C host: `make -C rawplay rawlink` (`rawplay/out/rawlink`), then
   `python3 rawplay/test_rawlink.py`
-  (descriptors against the frozen device bytes, protocol bytes vs ffmpeg, hostile `LI`,
-  reconnects, a dead ffmpeg, SIGTERM, the gadget bridge `rawplay/test_gadget.c` against
-  fifos, and the `weston_capture_v1` path against a real headless weston when it is
-  installed). Needs wayland-client and `wayland-scanner` at build time (`wayland-dev`);
+  (descriptors against the frozen device bytes, protocol bytes vs ffmpeg, changed-row and
+  changed-pixel reconstruction byte-for-byte, hostile `LI`, reconnects, a dead ffmpeg,
+  SIGTERM, the gadget bridge `rawplay/test_gadget.c` against fifos, and the
+  `weston_capture_v1` path against a real headless weston when it is installed). Needs wayland-client and `wayland-scanner` at build time (`wayland-dev`);
   there is no X11 dependency anywhere. `make -C rawplay` also builds the
   `weston-touch.so` module the session loads (weston-devel).
 * Audio loopback, no usb: `make out/rawplay && make -C rawplay rawlink linux-client`, then
@@ -878,11 +964,19 @@ restart, which `bench.py` does):
 
 `--rawplay PATH` benches another build against the one in `out` (the file must be named
 `rawplay`, the unit runs `/tmp/rawplay`), and writes `rawplay/out/bench-result-<label>.json`
-next to the printed summary. `--no-bands` turns changed-row updates off, so raw and bands
-can be compared under the same source.
+next to the printed summary. `--no-bands` and `--no-delta` turn the corresponding partial
+update off, so raw and each encoding can be compared under the same source.
 
-`rawlink stream|run --no-bands` is the corresponding debug switch. The unit needs no
-option: it advertises bands in `LI_CAPS` and accepts whichever form the host chooses.
+`--link-mb N` inserts a rate-limited unix-socket relay between `rawlink` and qemu's
+`usb-livi` and caps the downstream direction at N MB/s (upstream acks/touch are untouched).
+qemu's gadget has no wire cost, so a raw 60 fps stream can run in the emulator at 46 MB/s
+while a real high-speed port tops out around 35-45 MB/s; `--link-mb 30` makes the
+emulator pay that wire time and is the fair A/B for a bandwidth-limited car. The relay adds
+no code to the unit or the sender.
+
+`rawlink stream|run --no-bands|--no-delta` are the corresponding debug switches. The unit
+needs no option: it advertises both encodings in `LI_CAPS` and accepts whichever form the
+host chooses.
 
 `--video out.mp4` records the emulated panel (QMP `screendump`) and writes a real-time
 video with each captured frame held until the next capture:
