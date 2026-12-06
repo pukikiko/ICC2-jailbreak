@@ -820,6 +820,22 @@ stand-in for the real 532 MHz arm11, the gap is 31.7 vs 52.5 fps (+66%) and 17.5
 capture; at 60 fps the raw stream alone would need 46 MB/s, so the delta path is what
 makes a 60 fps panel rate possible at all.
 
+#### Touch latency
+
+The unit's touch path was already event driven: `input.c` posts the queue, `rawplay`'s
+input thread wakes on the semaphore, and the writer drains input before acks. Instrumenting
+the handoff showed the queue + OUT write costs **0.0 ms** of guest time, so there is no
+rawplay-side queueing to remove. The ~52 ms at icount 2 is the devi-tsc2007 driver's
+multi-sample acceptance (two X/Y pairs per press, 1 ms sample delay, 21 ms release timer)
+plus the emulated TSC2007/QMP injection; that is below rawplay.
+
+Video load is the part rawplay can affect. At 240 fps full-frame motion the old stream kept
+the OUT endpoint and qemu main loop busy enough that a touch waited behind acks and frame
+traffic: 8 clicks averaged 77.6 ms (median 79.0). The delta stream is ~3.7 MB/s and the
+writer batches queued acks, so the same load now averages 60.1 ms (median 56.8), 22% lower.
+At the panel's 60 fps the two builds are the same within noise (53.4 vs 52.2 ms; medians
+52.6 vs 52.5). An 8-click A/B at i2, `--source test --fps 60`, is the source for both rows.
+
 ### Direct zero-copy on the real car (2026-11)
 
 The table below used `--acm-mode -1`; the current default is `--acm-mode 9` (USB).
