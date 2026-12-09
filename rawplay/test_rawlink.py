@@ -57,7 +57,7 @@ class FakeUnit(threading.Thread):
 
     def __init__(self, path, ack=True, ready=True, garbage=b'', close_every=0,
                  touch=None, touch_burst=b'', knob=None, buttons=(), junk_after=0,
-                 touch_after=0.0, caps=0):
+                 touch_after=0.0, caps=0, reset_after=0, stale_after=0):
         super().__init__(daemon=True)
         self.path = path
         self.ack = ack
@@ -71,6 +71,8 @@ class FakeUnit(threading.Thread):
         self.junk_after = junk_after
         self.touch_after = touch_after
         self.caps = caps
+        self.reset_after = reset_after
+        self.stale_after = stale_after
         self.messages = []              # (type, seq, len, ts, payload)
         self.frames = 0
         self.conns = 0
@@ -179,7 +181,14 @@ class FakeUnit(threading.Thread):
                 self.frames += 1
                 if self.ack:
                     try:
-                        conn.sendall(b'LI\x08' + struct.pack('<I', seq) + b'\x01')
+                        status = b'\x02' if self.stale_after and \
+                            self.frames == self.stale_after else b'\x01'
+                        conn.sendall(b'LI\x08' + struct.pack('<I', seq) + status)
+                    except OSError:
+                        return b'', True
+                if self.reset_after and self.frames == self.reset_after:
+                    try:
+                        conn.sendall(b'LI\x0c')
                     except OSError:
                         return b'', True
                 if self.junk_after and self.frames == self.junk_after:
@@ -391,6 +400,93 @@ def test_caps_delta_static():
           all(m[2] >= 4 and m[2] % 512 == 0 and m[4][:2] == b'\x00\x00' and
               not any(m[4]) for m in deltas),
           f'rc={rc} deltas={[(m[2], m[4][:2]) for m in deltas[:3]]} err={err[-200:]!r}')
+
+
+def test_panel_rate_prefers_rows():
+    print('panel-rate caps never use the scatter delta')
+    src = make_source()
+    sock = os.path.join(TMP, 'panel.sock')
+    unit = FakeUnit(sock, caps=3)
+    unit.start_server()
+    rc, out, err, timedout = run_c([sock, '--usb', '--file', src, '--fps', '24',
+                                    '--width', '64', '--height', '48', '--window', '2',
+                                    '--seconds', '2'], timeout=10)
+    unit.stop()
+    pictures = [m for m in unit.messages if m[0] in (2, 5, 6)]
+    types = [m[0] for m in pictures]
+    check('panel-rate run exited cleanly', rc == 0 and not timedout,
+          f'rc={rc} timedout={timedout} err={err[-200:]!r}')
+    check('a 24 fps stream never sends delta', 6 not in types, str(types[:8]))
+    check('a 24 fps stream starts raw and uses changed rows',
+          2 in types and 5 in types, str(types[:8]))
+    frame = None
+    rebuilt = []
+    for mtype, seq, ln, ts, payload in pictures:
+        frame = apply_partial(frame, mtype, payload, 64, 48)
+        rebuilt.append(frame)
+    expected = reference_frames(src, 64, 48)
+    e, matched = 0, 0
+    for payload in rebuilt:
+        for _ in range(len(expected)):
+            hit = expected[e] == payload
+            e = (e + 1) % len(expected)
+            if hit:
+                matched += 1
+                break
+    check('every panel-rate picture rebuilds the source byte-for-byte',
+          matched == len(rebuilt), f'{matched}/{len(rebuilt)} matched')
+
+
+def test_panel_rate_full_refresh():
+    print('panel-rate periodic full picture')
+    sock = os.path.join(TMP, 'pfull.sock')
+    unit = FakeUnit(sock, caps=1)
+    unit.start_server()
+    rc, out, err, timedout = run_c([sock, '--test', '--width', '64', '--height', '48',
+                                    '--fps', '24', '--window', '2', '--seconds', '2.6'],
+                                   timeout=10)
+    unit.stop()
+    raws = [m for m in unit.messages if m[0] == 2]
+    check('panel-rate run exited cleanly', rc == 0 and not timedout,
+          f'rc={rc} timedout={timedout} err={err[-200:]!r}')
+    check('a panel-rate stream refreshes the whole picture at least twice',
+          len(raws) >= 2, f'{len(raws)} full pictures')
+
+
+def test_unit_reset():
+    print('unit reset discards the previous picture base')
+    src = make_source()
+    sock = os.path.join(TMP, 'reset.sock')
+    unit = FakeUnit(sock, caps=3, reset_after=4)
+    unit.start_server()
+    rc, out, err, timedout = run_c([sock, '--usb', '--file', src, '--fps', '60',
+                                    '--width', '64', '--height', '48', '--window', '2',
+                                    '--seconds', '1', '--no-bands'], timeout=10)
+    unit.stop()
+    pictures = [m for m in unit.messages if m[0] in (2, 5, 6)]
+    types = [m[0] for m in pictures]
+    raws = [m for m in pictures if m[0] == 2]
+    check('reset run exited cleanly', rc == 0 and not timedout,
+          f'rc={rc} timedout={timedout} err={err[-200:]!r}')
+    check('LI_RESET forces a new full picture', len(raws) >= 2, str(types[:10]))
+
+
+def test_stale_ack():
+    print('a stale partial update is repaired with a full picture')
+    src = make_source()
+    sock = os.path.join(TMP, 'stale.sock')
+    unit = FakeUnit(sock, caps=3, stale_after=4)
+    unit.start_server()
+    rc, out, err, timedout = run_c([sock, '--usb', '--file', src, '--fps', '60',
+                                    '--width', '64', '--height', '48', '--window', '2',
+                                    '--seconds', '1', '--no-bands'], timeout=10)
+    unit.stop()
+    pictures = [m for m in unit.messages if m[0] in (2, 5, 6)]
+    types = [m[0] for m in pictures]
+    raws = [m for m in pictures if m[0] == 2]
+    check('stale-ack run exited cleanly', rc == 0 and not timedout,
+          f'rc={rc} timedout={timedout} err={err[-200:]!r}')
+    check('a stale ack forces a new full picture', len(raws) >= 2, str(types[:10]))
 
 
 def test_no_chunked():
@@ -707,6 +803,10 @@ def main():
     test_caps_bands()
     test_caps_delta()
     test_caps_delta_static()
+    test_panel_rate_prefers_rows()
+    test_panel_rate_full_refresh()
+    test_unit_reset()
+    test_stale_ack()
     test_no_chunked()
     test_hostile_li()
     test_reconnect()

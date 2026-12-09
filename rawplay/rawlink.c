@@ -1393,6 +1393,7 @@ static int queue_video(struct stream *s, const unsigned char *payload)
     unsigned raw_wire = msg_wire((unsigned)s->frame_len);
     int caps = s->caps & (LR_CAP_BANDS | LR_CAP_DELTA);
     int can = caps && s->base_valid && !s->force_full;
+    int panel_rate = s->cfg->fps > 0 && s->cfg->fps <= 30;
     int band_ok = 0, delta_ok = 0;
     int full = 1, pick = 0;
 
@@ -1418,14 +1419,14 @@ static int queue_video(struct stream *s, const unsigned char *payload)
                 band_wire = msg_wire(band_payload);
             }
         }
-        if ((s->caps & LR_CAP_DELTA) && !s->cfg->no_delta) {
+        if (!panel_rate && (s->caps & LR_CAP_DELTA) && !s->cfg->no_delta) {
             delta_payload = delta_build(s, &delta_segs);
             delta_ok = delta_payload <= LR_DELTA_MAX;
             if (delta_ok) {
                 delta_wire = msg_wire(delta_payload);
             }
         }
-        if (s->cfg->fps > 0 && s->cfg->fps <= 30) {
+        if (panel_rate) {
             /* the panel's own 24 fps: the wire has room for whole changed rows, and they
              * are the safe update on the single-buffered panel (raw DMA or direct row
              * runs, no per-pixel scatter while a menu/page scrolls). delta is a
@@ -2566,6 +2567,10 @@ static int stream_init(struct stream *s, struct cfg *c)
     s->mic_fd = -1;
     sent_clear(s);
     s->started = now_sec();
+    if (c->fps > 0 && c->fps <= 30) {
+        slogf("rawstream: %d fps panel rate: changed rows or whole pictures, no delta",
+              c->fps);
+    }
     s->last_full_time = s->started;
     s->last_stats = s->started;
     s->last_msg = s->started;

@@ -211,10 +211,10 @@ working.
   a picture that would need more is sent whole instead.
 * The sender picks the correct form per captured picture: raw when both partial encodings
   are fragmented or would save less than an eighth of the wire. At the panel's own rate
-  (**configured source `--fps` up to 30**) delta is not used at all: bands are sent when
-  they save an eighth, otherwise a whole frame. Whole changed rows are zero-copy DMA and a
-  scroll/page transition does not ghost on the single-buffered panel; the scatter decode
-  is a high-rate encoding. Above 30 fps the selection is cheapest-wire (bands when within
+  (**configured source `--fps` up to 30**) delta is not used at all (the sender does not
+  even build the scatter map): bands are sent when they save an eighth, otherwise a whole
+  frame. Whole changed rows are zero-copy DMA and a scroll/page transition does not ghost
+  on the single-buffered panel; the scatter decode is a high-rate encoding. Above 30 fps the selection is cheapest-wire (bands when within
   a quarter of delta's bytes, otherwise delta), which is what the 60/240 fps benchmarks
   exercise. `--no-bands` and
   `--no-delta` in `rawlink` turn either off for an A/B. If a partial update is acked
