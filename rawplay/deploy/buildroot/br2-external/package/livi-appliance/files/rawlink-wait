@@ -44,8 +44,9 @@ umount /dev/ffs-liviraw 2>/dev/null
 # (80 ms), so a frame-sized burst is delayed and played instead of dropped. with audio
 # the run-mode video pipe is 256 KB, so only about one ffs request sits in front of PCM.
 #
-# changed-row updates (bands) are always on and only used when they save at least half
-# the picture; pass --no-bands to rawlink to A/B the raw frame path.
+# changed-row updates (bands) are preferred at this 24 fps panel rate (whole rows are
+# zero-copy DMA and avoid scatter ghosting on the single-buffered panel); pass
+# --no-bands to rawlink to A/B the raw frame path.
 export PULSE_SERVER=unix:/run/pulse/native
 export HOME=/tmp
 exec /opt/livi/rawlink run --wayland /run/livi/wayland-livi \

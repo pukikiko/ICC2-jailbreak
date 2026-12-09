@@ -180,6 +180,12 @@ the next update must be a whole frame.
 This single message carries both flow-control credit (any consumed frame) and the latency
 sample (displayed frames only). At 30 fps it costs 240 B/s.
 
+A fresh unit session sends `LI_RESET` (type 12, 3 B) before its first `LI_READY`. The host
+forgets the previous picture and sends a whole frame first; without it a player restart
+inside the 3 s heartbeat guard could get a delta built against the previous session's base,
+leaving the old menu on an otherwise blank panel. Old hosts skip the unknown type and keep
+working.
+
 #### Changed-row and changed-pixel pictures (2026-11/12)
 
 Two optional downstream encodings cut the wire time without changing the panel format. A
@@ -203,12 +209,17 @@ working.
   zero-padded to a whole maxpacket itself, so it is one bulk-in request with none of the
   sub-packet tail that used to cost a USB round trip per update. It is bounded to 256 KB;
   a picture that would need more is sent whole instead.
-* The sender picks the cheapest correct form per captured picture: raw when both partial
-  encodings are fragmented or would save less than an eighth of the wire, bands when their
-  zero-copy DMA is within a quarter of delta's bytes, otherwise delta. `--no-bands` and
+* The sender picks the correct form per captured picture: raw when both partial encodings
+  are fragmented or would save less than an eighth of the wire. At the panel's own rate
+  (**configured source `--fps` up to 30**) delta is not used at all: bands are sent when
+  they save an eighth, otherwise a whole frame. Whole changed rows are zero-copy DMA and a
+  scroll/page transition does not ghost on the single-buffered panel; the scatter decode
+  is a high-rate encoding. Above 30 fps the selection is cheapest-wire (bands when within
+  a quarter of delta's bytes, otherwise delta), which is what the 60/240 fps benchmarks
+  exercise. `--no-bands` and
   `--no-delta` in `rawlink` turn either off for an A/B. If a partial update is acked
-  stale, the sender forces a complete picture next; a periodic full picture (every 120
-  updates) repairs anything a dropped update could have left behind.
+  stale, the sender forces a complete picture next; a periodic full picture (at least once
+  a second) repairs anything a dropped update could have left behind.
 * The unit decodes a delta run by run and acks only after every run is written, so the
   latency sample still means "on the panel". On the appliance the whole
   message is queued in the socket at once (a 4 MB `SO_SNDBUF`): a message split across two

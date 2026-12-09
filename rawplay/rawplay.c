@@ -440,7 +440,7 @@ static volatile int need_full;      /* the panel lost the last picture; next ack
 
 static unsigned char qin[OUT_MAX][8], qlenin[OUT_MAX], qack[OUT_MAX][8];
 static unsigned qhead_in, qtail_in, qhead_ack, qtail_ack;
-static volatile int qlock, ready_pending, caps_pending;
+static volatile int qlock, ready_pending, caps_pending, reset_pending;
 static unsigned long dropped_in, dropped_ack;
 
 /* the writer sleeps on this instead of polling: an ack queued the moment a frame lands
@@ -1282,6 +1282,12 @@ static int pop_acks(unsigned char *m, int max)
     return n;
 }
 
+static void send_reset(void)
+{
+    reset_pending = 1;
+    sem_post(&out_sem);
+}
+
 static void send_ready(void)
 {
     ready_pending = 1;
@@ -1363,6 +1369,13 @@ static void *writer_thread(void *arg)
                                                    + (pcm_in.device & 0xf)) : 0xff;
             m[11] = (unsigned char)(aout.errors > 0xff ? 0xff : aout.errors);
             n = LI_AUDIO_CFG_LEN;
+        }
+        if (!n && reset_pending) {
+            reset_pending = 0;
+            m[0] = 'L';
+            m[1] = 'I';
+            m[2] = LI_RESET;
+            n = 3;
         }
         if (!n && ready_pending) {
             ready_pending = 0;
@@ -2321,6 +2334,7 @@ int main(int argc, char **argv)
     if (opt_hmi) {
         sem_init(&btn_sem, 0, 0);
     }
+    send_reset();
     send_ready();
     t_start = now_us();
     last_rx_us = t_start;

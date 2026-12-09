@@ -30,6 +30,9 @@
 #define LI_AUDIO_CFG       9
 #define LI_AUDIO           10
 #define LI_CAPS            11
+/* sent once by a fresh unit session: forget the previous picture and send a whole frame
+ * first. old hosts skip it as an unknown type, so it is a safe addition. */
+#define LI_RESET           12
 
 /* LI_CAPS flags. the message is fixed-size so a host that does not know the type can
  * skip its two magic bytes and resync without ever mistaking the payload for a header. */

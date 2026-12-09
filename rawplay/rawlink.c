@@ -122,6 +122,7 @@
 
 static const int li_needed[256] = { [LI_TOUCH] = 8, [LI_KNOB] = 4, [LI_BUTTON] = 5,
                                     [LI_READY] = 3, [LI_RAW] = 8,
+                                    [LI_RESET] = 3,
                                     [LI_AUDIO_CFG] = LI_AUDIO_CFG_LEN,
                                     [LI_CAPS] = LI_CAPS_LEN };
 
@@ -653,6 +654,7 @@ struct stream {
     int base_valid, force_full;
     unsigned caps;
     unsigned last_full_seq;
+    double last_full_time;
     unsigned long same_src;
     unsigned char li_buf[65536 + 64];
     size_t li_len;
@@ -924,6 +926,12 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
     double now = now_sec();
 
     s->last_msg = now;
+    if (t == LI_RESET && n >= 3) {
+        /* a fresh unit session has no picture on its panel; a partial update against the
+         * previous session's base would leave the old menu/scroll positions behind. */
+        window_reset(s, "unit reset", s->seq);
+        return;
+    }
     if (t == LI_TOUCH && n >= 8) {
         s->touch_pending = 1;
         s->touch_x = (unsigned)m[3] | (unsigned)m[4] << 8;
@@ -1389,7 +1397,8 @@ static int queue_video(struct stream *s, const unsigned char *payload)
     int full = 1, pick = 0;
 
     (void)payload;
-    if (s->frames - s->last_full_seq >= 120) {
+    if (s->frames - s->last_full_seq >= 120 ||
+        now_sec() - s->last_full_time >= 1.0) {
         s->force_full = 1;      /* periodic clean picture: repairs a missed stale update */
         can = 0;
     }
@@ -1416,7 +1425,15 @@ static int queue_video(struct stream *s, const unsigned char *payload)
                 delta_wire = msg_wire(delta_payload);
             }
         }
-        if (band_ok && (!delta_ok || band_wire <= delta_wire + delta_wire / 4)) {
+        if (s->cfg->fps > 0 && s->cfg->fps <= 30) {
+            /* the panel's own 24 fps: the wire has room for whole changed rows, and they
+             * are the safe update on the single-buffered panel (raw DMA or direct row
+             * runs, no per-pixel scatter while a menu/page scrolls). delta is a
+             * high-rate encoding; a scatter decode at this rate ghosts the scroll. */
+            if (band_ok && band_wire + raw_wire / 8 < raw_wire) {
+                pick = 1;
+            }
+        } else if (band_ok && (!delta_ok || band_wire <= delta_wire + delta_wire / 4)) {
             /* changed rows are zero-copy on the unit: only pay for a scatter decode when
              * it saves at least a quarter of the wire bytes again */
             pick = 1;
@@ -1451,6 +1468,7 @@ static int queue_video(struct stream *s, const unsigned char *payload)
     }
     if (full) {
         s->last_full_seq = s->frames;
+        s->last_full_time = now_sec();
         s->force_full = 0;
     }
     return 1;
@@ -2548,6 +2566,7 @@ static int stream_init(struct stream *s, struct cfg *c)
     s->mic_fd = -1;
     sent_clear(s);
     s->started = now_sec();
+    s->last_full_time = s->started;
     s->last_stats = s->started;
     s->last_msg = s->started;
     s->ff_retry_at = s->started;

@@ -1278,6 +1278,13 @@ static void send_knob(struct xport *x, int delta)
     xwrite_all(x, m, sizeof m);
 }
 
+static void send_reset(struct xport *x)
+{
+    unsigned char m[3] = { 'L', 'I', LI_RESET };
+
+    xwrite_all(x, m, sizeof m);
+}
+
 static void send_ready(struct xport *x)
 {
     static const unsigned char m[3 + LI_CAPS_LEN] = {
@@ -1762,6 +1769,7 @@ static int run_session(struct run *r)
     {
         int audio_on = r->cfg->audio || r->cfg->mic || r->cfg->mic_test;
 
+        send_reset(r->xport);
         send_ready(r->xport);
         if (audio_on) {
             send_audio_cfg(r->xport);

@@ -346,7 +346,7 @@ def test_caps_delta():
     sock = os.path.join(TMP, 'delta.sock')
     unit = FakeUnit(sock, caps=3)
     unit.start_server()
-    rc, out, err, timedout = run_c([sock, '--usb', '--file', src, '--fps', '10',
+    rc, out, err, timedout = run_c([sock, '--usb', '--file', src, '--fps', '60',
                                     '--width', '64', '--height', '48', '--window', '0',
                                     '--seconds', '2', '--no-bands'], timeout=15)
     unit.stop()
@@ -382,7 +382,7 @@ def test_caps_delta_static():
     unit = FakeUnit(sock, caps=3)
     unit.start_server()
     rc, out, err, timedout = run_c([sock, '--test', '--width', '64', '--height', '48',
-                                    '--fps', '30', '--window', '2', '--seconds', '2',
+                                    '--fps', '60', '--window', '2', '--seconds', '2',
                                     '--no-bands'], timeout=10)
     unit.stop()
     deltas = [m for m in unit.messages if m[0] == 6]
