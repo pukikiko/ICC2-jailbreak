@@ -282,7 +282,10 @@ At 24 fps a raw video stream is ~18.44 MB/s. The audio adds 3528 + 512 + 56 = 40
 H618's measured ~18.8 MB/s bulk limit stops setting the frame time; the appliance still
 captures at 24 fps because that is the panel's negotiated projection rate and keeps the
 two-frame window empty (a full raw frame at 30 fps would queue and add ~16 ms of ack
-latency).
+latency). One measured 800x480 General-page scroll at 24 fps sent 8.98 MB in 4.0 s on the
+safe rows path (**2.25 MB/s / 18.4 Mbit/s**, about 12% of the link) versus 1.81 MB
+(0.45 MB/s) for the delta that ghosts; the once-a-second full picture adds at most
+0.77 MB/s on average.
 
 ### 2.3 Unit receiver: `rawplay`
 
