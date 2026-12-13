@@ -430,6 +430,13 @@ static int hmi_resume_pending;      /* fallback: SIGCONT waits for a fresh butto
 static int hmi_video_pending;       /* the layer helper is attaching after a window */
 static int hmi_video_ready;         /* its surface is mapped; wait for buttons to stop */
 static volatile int need_full;      /* the panel lost the last picture; next ack asks for one */
+/* the sequence of the picture the panel currently shows, when that is known. a bands or
+ * delta update is built by the sender against the immediately preceding picture message,
+ * so only seq-1 can be applied; anything else is refused and acked with "a full picture
+ * is needed". that is what makes a skipped whole frame (newest-wins, an HMI window, a
+ * lost ack) safe without asking the sender to wait for every ack. */
+static int panel_seq_valid;
+static unsigned panel_seq;
 
 /* nothing writes the bulk-out pipe from the thread that produces a message: the input
  * thread and the frame loop queue, and one writer thread drains input first, then the
@@ -1292,7 +1299,13 @@ static void send_ready(void)
 {
     ready_pending = 1;
     caps_pending = 1;
-    mic_cfg_pending = 1;
+    if (opt_audio) {
+        /* LI_AUDIO_CFG is the handshake that makes the host send its PCM config and
+         * chunks. with --no-audio there is nothing here to play them on, so do not
+         * advertise: the host then keeps the link video-only instead of feeding a
+         * stream this unit drops. */
+        mic_cfg_pending = 1;
+    }
     sem_post(&out_sem);
 }
 
@@ -1663,6 +1676,9 @@ static void resync_stream(void)
 {
     raw_usb_resync();
     rxpos = rxlen = 0;
+    /* the stream lost its place; whatever is on the panel is no longer a known base */
+    panel_seq_valid = 0;
+    need_full = 1;
 }
 
 /* returns 1 on a header, 0 when no bytes are available yet, -1 on a dead link */
@@ -2150,6 +2166,7 @@ static void hmi_window_open(void)
         hmi_resume_pending = 1;
     }
     hmi_active = 1;
+    panel_seq_valid = 0;       /* the layer is gone; its picture is not on the panel */
     if (from == HMI_FROM_REVERSE) {
         printf("rawplay: reverse gear, hmi back\n");
         jlog("rawplay: reverse gear, hmi back");
@@ -2173,6 +2190,8 @@ static void hmi_window_close(void)
     hmi_resume_pending = 0;
     if (!layer_video) {
         hmi_signal(HMI_SIGSTOP);
+        need_full = 1;          /* the hmi drew over the panel while the window was open */
+        panel_seq_valid = 0;
         hmi_window_log_close();
         return;
     }
@@ -2184,6 +2203,7 @@ static void hmi_window_close(void)
             fb.pixels = fb_direct;
         }
         need_full = 1;              /* the hmi may have drawn over the panel */
+        panel_seq_valid = 0;
         if (opt_hmi) {
             hmi_signal(HMI_SIGSTOP);
         }
@@ -2394,6 +2414,7 @@ int main(int argc, char **argv)
                     }
                     layer_video = 0;
                     need_full = 1;      /* the hmi may have drawn over the panel */
+                    panel_seq_valid = 0;
                     if (opt_hmi) {
                         hmi_signal(HMI_SIGSTOP);
                     }
@@ -2404,6 +2425,7 @@ int main(int argc, char **argv)
                 hmi_video_pending = 0;
                 hmi_video_ready = 0;
                 need_full = 1;      /* the fresh layer has no picture on it */
+                panel_seq_valid = 0;
                 jlog("rawplay: video layer back after the hmi window");
                 hmi_window_log_close();
             }
@@ -2479,13 +2501,19 @@ int main(int argc, char **argv)
         } else if (type == LR_BANDS) {
             long long t0 = now_us();
             int susp = video_suspended();
-            int bad = susp ? skip_payload(len) : read_bands(len) < 0;
+            int no_base = !panel_seq_valid || panel_seq + 1 != seq;
+            int skip = susp || no_base;
+            int bad = skip ? skip_payload(len) : read_bands(len) < 0;
 
             if (bad) {
                 if (raw_usb_error()) {
                     printf("rawplay: bulk-in error in bands, dropped update %u\n", seq);
                     jlog("rawplay: bulk-in error in bands, dropped update %u", seq);
-                    send_ack(seq, 2);
+                    if (!skip) {
+                        panel_seq_valid = 0;   /* the rows copied so far are not a base */
+                        need_full = 1;
+                    }
+                    send_ack(seq, (skip ? 2 : 2 | 4));
                     resync_stream();
                     continue;
                 }
@@ -2496,23 +2524,31 @@ int main(int argc, char **argv)
             rx_bytes += len;
             last_rx_us = now_us();
             frames++;
-            if (susp) {
-                superseded++;       /* an HMI window: received, not painted */
-                send_ack(seq, 2);
+            if (skip) {
+                superseded++;       /* an HMI window or a base that is not this picture's */
+                send_ack(seq, susp ? 2 : 2 | 4);
             } else {
                 drawn++;
+                panel_seq = seq;
+                panel_seq_valid = 1;
                 send_ack(seq, 1);
             }
         } else if (type == LR_DELTA) {
             long long t0 = now_us();
             int susp = video_suspended();
-            int bad = susp ? skip_payload(len) : read_delta(len) < 0;
+            int no_base = !panel_seq_valid || panel_seq + 1 != seq;
+            int skip = susp || no_base;
+            int bad = skip ? skip_payload(len) : read_delta(len) < 0;
 
             if (bad) {
                 if (raw_usb_error()) {
                     printf("rawplay: bulk-in error in delta, dropped update %u\n", seq);
                     jlog("rawplay: bulk-in error in delta, dropped update %u", seq);
-                    send_ack(seq, 2);
+                    if (!skip) {
+                        panel_seq_valid = 0;   /* the runs copied so far are not a base */
+                        need_full = 1;
+                    }
+                    send_ack(seq, (skip ? 2 : 2 | 4));
                     resync_stream();
                     continue;
                 }
@@ -2523,11 +2559,13 @@ int main(int argc, char **argv)
             rx_bytes += len;
             last_rx_us = now_us();
             frames++;
-            if (susp) {
-                superseded++;       /* an HMI window: received, not painted */
-                send_ack(seq, 2);
+            if (skip) {
+                superseded++;       /* an HMI window or a base that is not this picture's */
+                send_ack(seq, susp ? 2 : 2 | 4);
             } else {
                 drawn++;
+                panel_seq = seq;
+                panel_seq_valid = 1;
                 send_ack(seq, 1);
             }
         } else if (type == LR_FRAME) {
@@ -2617,15 +2655,15 @@ int main(int argc, char **argv)
                 send_ack(seq, 2);
                 continue;
             }
-            /* a header already sitting in the refill buffer means this frame is already
-             * old news: consume it without painting it (newest-wins). an audio message
-             * between frames is not a superseding frame, so only a complete-looking
-             * FRAME header counts here. */
+            /* a complete FRAME header already sitting in the refill buffer means this
+             * frame is old news: only another whole picture supersedes it. a bands/delta
+             * message is an update against *this* picture, so discarding the base here
+             * would paint that update onto a blank panel (the first-second distortion
+             * after a player start). an audio message between frames is not a picture. */
             if (rxlen - rxpos >= LR_HEADER && rxbuf[rxpos] == LR_MAGIC0 &&
                 rxbuf[rxpos + 1] == LR_MAGIC1 &&
-                ((rxbuf[rxpos + 2] == LR_FRAME &&
-                  rd32le(rxbuf + rxpos + 4) == (unsigned)expected_len) ||
-                 rxbuf[rxpos + 2] == LR_BANDS || rxbuf[rxpos + 2] == LR_DELTA)) {
+                rxbuf[rxpos + 2] == LR_FRAME &&
+                rd32le(rxbuf + rxpos + 4) == (unsigned)expected_len) {
                 if (discard(len) < 0) {
                     printf("rawplay: bulk-in error while discarding, resyncing\n");
                     resync_stream();
@@ -2639,10 +2677,12 @@ int main(int argc, char **argv)
                 if (raw_usb_error()) {
                     /* the frame is lost mid-transfer. ack it stale so the host's window
                      * moves on, resync, and take the next header. the panel holds part
-                     * of the frame; the next one overwrites it */
+                     * of the frame, so it is not a valid base until a whole one lands */
                     printf("rawplay: bulk-in error mid frame, dropped frame %u\n", seq);
                     jlog("rawplay: bulk-in error mid frame, dropped frame %u, %llu kb, "
                          "%lu frames", seq, rx_bytes / 1024, frames);
+                    panel_seq_valid = 0;
+                    need_full = 1;
                     send_ack(seq, 2);
                     resync_stream();
                     continue;
@@ -2653,6 +2693,8 @@ int main(int argc, char **argv)
                      frames);
                 break;
             }
+            panel_seq = seq;
+            panel_seq_valid = 1;
             rx_us += now_us() - t0;
             rx_bytes += len;
             last_rx_us = now_us();

@@ -215,7 +215,10 @@ int qa_write(struct qa_pcm *p, const void *buf, int len)
             if ((stalls++ % 10) == 0 && qa_recover(p) < 0) {
                 return -1;
             }
-            if (stalls > 1000) {
+            if (stalls > 100) {
+                /* 200 ms without the device freeing a fragment is not a slow codec,
+                 * it is a stopped one: reopen instead of blocking the audio thread
+                 * (and the whole ring) for the old two seconds. */
                 return -1;
             }
             usleep(2000);

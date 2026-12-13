@@ -186,6 +186,16 @@ inside the 3 s heartbeat guard could get a delta built against the previous sess
 leaving the old menu on an otherwise blank panel. Old hosts skip the unknown type and keep
 working.
 
+The unit itself tracks the sequence number of the picture on the panel. A changed-row or
+changed-pixel update is built against the immediately preceding picture message, so it can
+only be applied when its seq is `panel_seq + 1`; anything else (startup, a whole picture
+the unit skipped, a failed transfer, an HMI window) is read and acked stale with ack bit 2
+("a full picture is needed") instead of being painted onto the wrong base. This is what
+keeps a reader that starts or resyncs mid-stream from showing the first second distorted,
+and it lets the sender keep two pictures in flight with a speculative diff base: if the
+chain broke, the next partial is refused and repaired with a whole picture instead of
+leaving a mixed panel until the periodic refresh.
+
 #### Changed-row and changed-pixel pictures (2026-11/12)
 
 Two optional downstream encodings cut the wire time without changing the panel format. A
@@ -193,7 +203,9 @@ unit advertises them in `LI_CAPS` (type 11, 8 B: `magic,type,ver,flags,reserved[
 bit 0 = bands, bit 1 = delta), sent next to every `LI_READY`. A host that does not know
 the type skips its two magic bytes and resyncs, and a unit that does not send it gets
 whole raw frames, so old hosts, old units and the frozen `test_rawlink.py` fixtures keep
-working.
+working. The sender forgets the caps on every reader reset and link loss; a reconnected
+older unit (or player) gets whole pictures until its first `LI_CAPS`, instead of being
+sent an encoding it never advertised.
 
 * **`LR_BANDS` (type 5)** carries only rows that changed since the last sent picture. The
   payload is one 512-byte map (`u16 count, u16 reserved`, then `count * {u16 y, u16 rows}`,
@@ -217,9 +229,9 @@ working.
   on the single-buffered panel; the scatter decode is a high-rate encoding. Above 30 fps the selection is cheapest-wire (bands when within
   a quarter of delta's bytes, otherwise delta), which is what the 60/240 fps benchmarks
   exercise. `--no-bands` and
-  `--no-delta` in `rawlink` turn either off for an A/B. If a partial update is acked
-  stale, the sender forces a complete picture next; a periodic full picture (at least once
-  a second) repairs anything a dropped update could have left behind.
+  `--no-delta` in `rawlink` turn either off for an A/B. If a picture is acked stale (whole
+  or partial), the sender forces a complete picture next; a periodic full picture (at
+  least once a second) repairs anything a dropped update could have left behind.
 * The unit decodes a delta run by run and acks only after every run is written, so the
   latency sample still means "on the panel". On the appliance the whole
   message is queued in the socket at once (a 4 MB `SO_SNDBUF`): a message split across two
@@ -248,7 +260,10 @@ upstream (unit -> host):
 * `LR_AUDIO_CFG` is sent after the unit says it supports audio, in the one-second
   `LI_AUDIO_CFG` heartbeat, and again whenever the reader resets. The unit opens playback
   on the first message and treats a repeat as a no-op: flushing the ring on every
-  heartbeat used to discard up to a full prebuffer once a second. `LR_AUDIO` chunks are
+  heartbeat used to discard up to a full prebuffer once a second. Repeating the config
+  with the heartbeat is deliberate: if the unit's PCM device was not ready when the first
+  one arrived (a player started very early), a later heartbeat still opens it instead of
+  leaving the session silent until the player is restarted. `LR_AUDIO` chunks are
   then interleaved with `FRAME` messages. The host prioritises a queued audio message
   over the next video frame at every message boundary, but a frame already in flight
   completes first.
@@ -503,7 +518,11 @@ handling).
 * No encoding, no bitrate, no VBV, no keyframes: the host writes each captured frame once.
 * **A host that does not fall over**: a lost unix socket is retried, a dead ffmpeg pipe is
   respawned, malformed `LI` messages are skipped, and the gadget is rebound if functionfs
-  unbinds, so the only clean exits are `--seconds` and a signal.
+  unbinds -- including while a `stream` client is connected, where the bridge thread
+  services the rebind because the accept loop is blocked in that connection. The ack
+  watchdog counts progress of the credit window, not any `LI` message, so a lost picture
+  ack cannot be hidden behind the unit's ready heartbeats. The only clean exits are
+  `--seconds` and a signal.
 
 ### 2.4.1 Host audio pipeline
 
@@ -936,10 +955,20 @@ cache/sdram stalls qemu does not model.
   `python3 rawplay/test_rawlink.py`
   (descriptors against the frozen device bytes, protocol bytes vs ffmpeg, changed-row and
   changed-pixel reconstruction byte-for-byte, hostile `LI`, reconnects, a dead ffmpeg,
-  SIGTERM, the gadget bridge `rawplay/test_gadget.c` against fifos, and the
+  SIGTERM, the gadget bridge `rawplay/test_gadget.c` against fifos, the repeated
+  audio-config heartbeat, zero frame padding for a geometry that is not a whole maxpacket,
+  caps not leaking across a reconnect, and the
   `weston_capture_v1` path against a real headless weston when it is installed). Needs wayland-client and `wayland-scanner` at build time (`wayland-dev`);
   there is no X11 dependency anywhere. `make -C rawplay` also builds the
   `weston-touch.so` module the session loads (weston-devel).
+* Unit protocol in the emulator: `python3 rawplay/test_rawplay_qemu.py` (add `--stage` for
+  the staging ring, `--no-audio` to check that the player then stops offering the audio
+  handshake). It resumes the `started` snapshot, uploads `out/rawplay`, drives it
+  with scripted LR messages as the host and checks the LI acks: the handshake, a partial
+  before a whole picture (stale + bit 2, not painted), full/bands/delta reconstruction
+  against a QMP screendump, a partial whose base seq is not the previous picture (refused
+  and repaired), the climate HMI window (updates stale, then bit 2 and normal partials
+  after the fresh layer), and the same from the staged transport.
 * Audio loopback, no usb: `make out/rawplay && make -C rawplay rawlink linux-client`, then
   `python3 rawplay/test_audio.py`. It runs rawplay-linux against `rawlink stream --test`,
   checks the 1 kHz downstream s16/44.1 stereo tone and the 440 Hz u8/8k mic loopback are

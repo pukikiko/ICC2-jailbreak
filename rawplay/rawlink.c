@@ -643,7 +643,7 @@ struct stream {
     int lat_count, lat_pos;
     double lat_max;
     unsigned frames, total_bytes, stale_src;
-    double started, last_stats, last_ready, last_msg, stop_at;
+    double started, last_stats, last_ready, stop_at;
     FILE *events;
     /* two whole-frame buffers: the one being captured and the last one sent. a raw full
      * frame goes out straight from pending (its 512-byte header sits in the reserved
@@ -656,6 +656,7 @@ struct stream {
     unsigned last_full_seq;
     double last_full_time;
     unsigned long same_src;
+    double last_ack;                /* last time the unit advanced the credit window */
     unsigned char li_buf[65536 + 64];
     size_t li_len;
     int touch_pending;              /* a queued run of touch samples, newest wins */
@@ -783,7 +784,9 @@ static void sent_record(struct stream *s, unsigned seq, double t, int bands)
 
 /* every slot empty. seq 0 is a valid frame number, so a zeroed slot must never look like
  * a record of it: an ack for seq 0 after a reset used to match a cleared slot and report
- * the host's uptime as the latency (the ~1e6 ms max in the old stats). */
+ * the host's uptime as the latency (the ~1e6 ms max in the old stats). HDR_NO_SEQ itself
+ * is not a frame sequence either, so sent_take must not search for it: a corrupt ack with
+ * that value would match a used slot and report a bogus latency sample. */
 static void sent_clear(struct stream *s)
 {
     int i;
@@ -800,6 +803,9 @@ static int sent_take(struct stream *s, unsigned seq, double *t, int *bands)
 {
     int i;
 
+    if (seq == HDR_NO_SEQ) {
+        return 0;               /* the empty-slot sentinel, never a real frame */
+    }
     for (i = 0; i < SENT_MAX; i++) {
         if (s->sent[i].seq == seq) {
             *t = s->sent[i].t;
@@ -876,6 +882,7 @@ static void stats_line(struct stream *s, int final)
 static void window_reset(struct stream *s, const char *why, unsigned seq)
 {
     s->acked = s->seq;
+    s->last_ack = now_sec();
     s->lat_floor = s->seq;
     sent_clear(s);
     lat_reset(s);
@@ -887,6 +894,10 @@ static void window_reset(struct stream *s, const char *why, unsigned seq)
     aq_clear(s);
     s->force_full = 1;
     s->base_valid = 0;
+    /* a fresh reader/session may be an older unit (or an older player on the same unit)
+     * that does not know the partial encodings. LI_CAPS is re-sent with the unit's ready
+     * heartbeat, so the caps come back a moment later; until then only whole pictures. */
+    s->caps = 0;
     s->mode_pending = 1;
     if (s->audio_ready && s->cfg->audio) {
         s->audio_cfg_pending = 1;
@@ -925,7 +936,6 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
     unsigned t = m[2];
     double now = now_sec();
 
-    s->last_msg = now;
     if (t == LI_RESET && n >= 3) {
         /* a fresh unit session has no picture on its panel; a partial update against the
          * previous session's base would leave the old menu/scroll positions behind. */
@@ -953,8 +963,12 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
         s->audio_ready = 1;
         if (s->cfg->audio && fmt == AUDIO_IN_FORMAT && rate == AUDIO_IN_RATE &&
             channels == AUDIO_IN_CHANNELS && chunk_ms == AUDIO_IN_CHUNK_MS) {
+            /* the unit advertises this every second. repeat the config every time, the
+             * same one-second heartbeat the README describes: if the first cfg was lost
+             * or the unit's PCM device was not ready yet, playback still starts later.
+             * the unit treats a repeat as a no-op while it is running. */
+            s->audio_cfg_pending = 1;
             if (!was_ready) {
-                s->audio_cfg_pending = 1;
                 s->audio_next_at = now;
             }
         } else if (s->cfg->audio) {
@@ -1022,6 +1036,7 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
     } else if (t == LI_RAW && n >= 8) {
         unsigned rseq = (unsigned)m[3] | (unsigned)m[4] << 8 | (unsigned)m[5] << 16
                         | (unsigned)m[6] << 24;
+        unsigned was_acked = s->acked;
 
         /* clamp: a stale or corrupt ack from a previous run must not make seq - acked
          * underflow and wedge the window until the watchdog notices */
@@ -1030,9 +1045,11 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
         } else if (rseq + 1 > s->acked) {
             s->acked = rseq + 1;
         }
+        if (s->acked != was_acked) {
+            s->last_ack = now_sec();
+        }
         {
             double t0;
-            int bands = 0;
 
             if (m[7] & 4) {
                 /* the unit lost the picture (a fresh overlay surface after an hmi
@@ -1043,7 +1060,7 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
                 s->base_valid = 0;
                 txq_clear(s);
             }
-            if (sent_take(s, rseq, &t0, &bands)) {
+            if (sent_take(s, rseq, &t0, NULL)) {
                 if (m[7] & 1) {
                     double lat = (now - t0) * 1000.0;
 
@@ -1051,12 +1068,16 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
                     if (s->events) {
                         fprintf(s->events, "%.3f drawn %u %.1f\n", now, rseq, lat);
                     }
-                } else if (bands) {
-                    /* the unit skipped a changed-row update. once one is missing the
-                     * previous picture is no longer a valid diff base: send a complete
-                     * one next, or the next bands would leave that hole forever. */
+                } else {
+                    /* the unit skipped this picture, whole or partial. the diff base the
+                     * sender keeps is the message it just sent, and that is not on the
+                     * panel: any following bands/delta would be applied to a different
+                     * picture (the stale-full-frame case left the panel mixed for up to
+                     * the periodic full picture). drop queued diffs and send a complete
+                     * picture next. */
                     s->force_full = 1;
                     s->base_valid = 0;
+                    txq_clear(s);
                 }
             }
         }
@@ -1462,9 +1483,15 @@ static int queue_video(struct stream *s, const unsigned char *payload)
         full = 0;
     } else {
         unsigned char *msg = s->pending;
+        unsigned pad = raw_wire - MSG_HDR - (unsigned)s->frame_len;
 
         build_hdr(msg, LR_FRAME, (unsigned)s->frame_len, s->seq, now_ms());
         memset(msg + LR_HDR, 0, MSG_HDR - LR_HDR);
+        if (pad) {
+            /* the receiver's next header scan starts right after the payload; the pad is
+             * scanned too, so it must be zero, not the previous frame's leftovers. */
+            memset(msg + MSG_HDR + s->frame_len, 0, pad);
+        }
         video_push(s, msg, raw_wire, 0);
     }
     if (full) {
@@ -1864,15 +1891,20 @@ static void link_lost(struct stream *s, struct outlink *o)
     o->next_try = now_sec() + 0.5;
     tx_clear(s);
     s->acked = s->seq;
+    s->last_ack = now_sec();
     s->lat_floor = s->seq;
     sent_clear(s);
     lat_reset(s);
     s->touch_pending = 0;       /* a held touch from the old link is stale */
+    s->li_len = 0;              /* a partial LI message belongs to the old link */
     s->mode_pending = 1;
     s->base_valid = 0;
     s->force_full = 1;
+    s->caps = 0;                /* the next session re-advertises its encodings */
     s->audio_ready = 0;
     s->audio_cfg_pending = 0;
+    s->mic_have_seq = 0;        /* the new link starts its microphone sequence */
+    s->mic_drops_logged = 0;
     aq_clear(s);
     s->audio_pending_len = 0;
     slogf("rawstream: %s went away, reconnecting", s->cfg->path);
@@ -2524,8 +2556,10 @@ static int stream_init(struct stream *s, struct cfg *c)
         s->window = 64;
     }
     s->sendcap = MSG_HDR + (size_t)s->frame_len + LR_DELTA_MAX + LR_BAND_MAP + 4096;
-    s->pending = malloc(MSG_HDR + (size_t)s->frame_len);
-    s->prev = malloc(MSG_HDR + (size_t)s->frame_len);
+    /* the frame buffers reserve one extra maxpacket: a geometry whose raw payload is not
+     * a whole maxpacket still sends the zero pad that keeps every LR message aligned. */
+    s->pending = malloc(MSG_HDR + (size_t)s->frame_len + MPS);
+    s->prev = malloc(MSG_HDR + (size_t)s->frame_len + MPS);
     s->dropbuf = malloc((size_t)s->frame_len);
     s->sendbuf = malloc(s->sendcap);
     s->changed_rows = malloc((size_t)c->height);
@@ -2567,13 +2601,13 @@ static int stream_init(struct stream *s, struct cfg *c)
     s->mic_fd = -1;
     sent_clear(s);
     s->started = now_sec();
+    s->last_ack = s->started;      /* no picture is in flight yet */
     if (c->fps > 0 && c->fps <= 30) {
         slogf("rawstream: %d fps panel rate: changed rows or whole pictures, no delta",
               c->fps);
     }
     s->last_full_time = s->started;
     s->last_stats = s->started;
-    s->last_msg = s->started;
     s->ff_retry_at = s->started;
     s->stop_at = c->seconds > 0.0 ? s->started + c->seconds : 0.0;
     s->mode_pending = 1;
@@ -2782,14 +2816,14 @@ static void stream_loop(struct stream *s, struct outlink *o, int rx_fd)
             }
         }
         maybe_rebind();
-        /* a reader that went quiet with frames in flight is either not reading yet (a
-         * player started after the sender) or lost its place in a mid-stream start; drop
-         * the window and send the mode again so it can resync */
-        if (s->seq - s->acked >= (unsigned)(s->window ? s->window : 1)
-            && now - s->last_msg > 5.0) {
+        /* a reader that went quiet with a picture in flight is either not reading yet (a
+         * player started after the sender) or lost its place in a mid-stream start. the
+         * test is the last ack *progress*, not the last LI message: ready heartbeats keep
+         * arriving when the unit's ack for a picture was lost, and the old test then
+         * never reset and the picture pipeline stayed wedged forever. */
+        if (s->seq != s->acked && now - s->last_ack > 5.0) {
             slogf("rawstream: no acks for 5 s, resending mode and resetting the window");
             window_reset(s, NULL, 0);
-            s->last_msg = now;
         }
         if (s->cfg->stats && now - s->last_stats >= 5.0) {
             s->last_stats = now;
@@ -3480,17 +3514,19 @@ static int client_gone(int conn)
 {
     struct pollfd p = { conn, POLLIN, 0 };
     char c;
+    ssize_t n;
 
     if (poll(&p, 1, 0) <= 0) {
         return 0;
     }
-    if (recv(conn, &c, 1, MSG_PEEK) == 0) {
+    n = recv(conn, &c, 1, MSG_PEEK);
+    if (n == 0) {
+        return 1;               /* orderly close */
+    }
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
         return 1;
     }
-    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-        return 1;
-    }
-    return 0;
+    return 0;                   /* pending bytes, or a transient error */
 }
 
 /* open ep1 for the current enable generation. the caller closes any previous fd first
@@ -3520,11 +3556,15 @@ static int ep1_acquire(struct gadget *g, int *ep1, int *gen)
     return 0;
 }
 
+static void gadget_rebind(struct gadget *g);
+
 /* one client connection: socket -> ep1, until the client goes away. the unit -> host
  * direction belongs to the pump thread and keeps running across clients. the unit
  * re-selects the configuration as its class drivers and the player come and go and the
  * kernel tears the function down and back up under us; the client stays connected and
- * ep1 is reopened on the next enable. */
+ * ep1 is reopened on the next enable. if functionfs reports a real unbind, this thread
+ * must service it: gadget_serve is blocked in here for as long as the client is
+ * connected, so it never reaches its own rebind check. */
 static void bridge_client(struct gadget *g, int conn)
 {
     /* one request in flight at 256 KB instead of four at 64 KB: ffs completes a write
@@ -3544,6 +3584,13 @@ static void bridge_client(struct gadget *g, int conn)
             }
             gen = -1;
             plen = 0;
+            if (g->unbind && now_sec() >= g->rebind_at) {
+                gadget_rebind(g);
+                if (client_gone(conn)) {
+                    break;
+                }
+                continue;
+            }
             if (client_gone(conn)) {
                 break;
             }

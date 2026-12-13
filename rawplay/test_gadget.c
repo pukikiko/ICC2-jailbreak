@@ -105,6 +105,22 @@ int main(void)
         perror("socketpair");
         return 2;
     }
+    /* pending bytes must not be mistaken for a closed client (the old probe read into
+     * recv() but then tested errno even when it returned 1) */
+    {
+        int cv[2];
+
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, cv) == 0) {
+            char c;
+
+            (void)!write(cv[0], "x", 1);
+            expect(client_gone(cv[1]) == 0, "pending client data is not a close");
+            (void)!read(cv[1], &c, 1);
+            close(cv[0]);
+            expect(client_gone(cv[1]) == 1, "a closed client is detected");
+            close(cv[1]);
+        }
+    }
     set_nonblock(sv[0]);
     g.client_fd = sv[0];
     g.enabled = 1;
