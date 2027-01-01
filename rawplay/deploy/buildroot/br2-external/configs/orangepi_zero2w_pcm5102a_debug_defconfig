@@ -1,0 +1,134 @@
+# Orange Pi Zero 2W PCM5102A debug image: the PCM5102A image with the UART
+# console (kernel console + getty), initcall_debug and loglevel=7 in the boot
+# script, dropbear, and ffmpeg for rawlink's --test source.  Use it to check
+# the AHUB probe, the ALSA card and the DAC on a new board.  never ship it.
+
+BR2_aarch64=y
+BR2_TOOLCHAIN_BUILDROOT_GLIBC=y
+BR2_TOOLCHAIN_BUILDROOT_CXX=y
+BR2_PACKAGE_HOST_LINUX_HEADERS_CUSTOM_6_12=y
+BR2_ENABLE_LOCALE=y
+BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_LIVI_APPLIANCE_PATH)/patches"
+
+BR2_INIT_SYSTEMD=y
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_LIVI_APPLIANCE_PATH)/board/common/busybox.fragment"
+BR2_TARGET_GENERIC_HOSTNAME="livi-debug"
+BR2_TARGET_GENERIC_ISSUE="LIVI appliance (debug)"
+BR2_TARGET_GENERIC_GETTY=y
+BR2_TARGET_GENERIC_GETTY_PORT="ttyS0"
+BR2_TARGET_GENERIC_GETTY_BAUDRATE_115200=y
+# BR2_TARGET_GENERIC_REMOUNT_ROOTFS_RW is not set
+
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_LIVI_APPLIANCE_PATH)/board/common/post-build.sh"
+BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_LIVI_APPLIANCE_PATH)/board/orangepi_zero2w/post-image.sh"
+
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.118"
+BR2_LINUX_KERNEL_USE_ARCH_DEFAULT_CONFIG=y
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_LIVI_APPLIANCE_PATH)/board/orangepi_zero2w/linux.fragment $(BR2_EXTERNAL_LIVI_APPLIANCE_PATH)/board/orangepi_zero2w/linux-pcm5102a.fragment"
+BR2_LINUX_KERNEL_DTS_SUPPORT=y
+BR2_LINUX_KERNEL_INTREE_DTS_NAME="allwinner/sun50i-h618-orangepi-zero2w"
+# uncompressed Image like the release image (see that defconfig: U-Boot's
+# zstd is slower than the extra SD read)
+BR2_LINUX_KERNEL_IMAGE=y
+BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
+# the UWE5622 SDIO bus (mmc1 + wifi regulators/pwrseq): a DTS-only patch,
+# so no driver is built into the kernel. The driver itself is the
+# out-of-tree package below, built against this same kernel tree.
+BR2_LINUX_KERNEL_PATCH="$(BR2_EXTERNAL_LIVI_APPLIANCE_PATH)/board/orangepi_zero2w/kernel-patches $(BR2_EXTERNAL_LIVI_APPLIANCE_PATH)/board/orangepi_zero2w/kernel-patches-pcm5102a"
+
+BR2_TARGET_ARM_TRUSTED_FIRMWARE=y
+BR2_TARGET_ARM_TRUSTED_FIRMWARE_CUSTOM_VERSION=y
+BR2_TARGET_ARM_TRUSTED_FIRMWARE_CUSTOM_VERSION_VALUE="v2.15.0"
+BR2_TARGET_ARM_TRUSTED_FIRMWARE_PLATFORM="sun50i_h616"
+
+BR2_TARGET_UBOOT=y
+BR2_TARGET_UBOOT_BUILD_SYSTEM_KCONFIG=y
+BR2_TARGET_UBOOT_CUSTOM_VERSION=y
+BR2_TARGET_UBOOT_CUSTOM_VERSION_VALUE="2026.10"
+BR2_TARGET_UBOOT_BOARD_DEFCONFIG="orangepi_zero2w"
+BR2_TARGET_UBOOT_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_LIVI_APPLIANCE_PATH)/board/orangepi_zero2w/uboot.fragment"
+BR2_TARGET_UBOOT_NEEDS_DTC=y
+BR2_TARGET_UBOOT_NEEDS_PYLIBFDT=y
+BR2_TARGET_UBOOT_NEEDS_OPENSSL=y
+BR2_TARGET_UBOOT_NEEDS_GNUTLS=y
+BR2_TARGET_UBOOT_NEEDS_ATF_BL31=y
+BR2_TARGET_UBOOT_SPL=y
+BR2_TARGET_UBOOT_SPL_NAME="u-boot-sunxi-with-spl.bin"
+BR2_TARGET_UBOOT_CUSTOM_MAKEOPTS="SCP=/dev/null"
+
+BR2_PACKAGE_HOST_GENIMAGE=y
+BR2_PACKAGE_HOST_UBOOT_TOOLS=y
+
+BR2_TARGET_ROOTFS_SQUASHFS=y
+BR2_TARGET_ROOTFS_SQUASHFS4_ZSTD=y
+BR2_TARGET_ROOTFS_SQUASHFS_BS_128K=y
+# BR2_TARGET_ROOTFS_TAR is not set
+# BR2_TARGET_ROOTFS_EXT2 is not set
+
+BR2_PACKAGE_SYSTEMD_ANALYZE=y
+# BR2_PACKAGE_SYSTEMD_NETWORKD is not set
+# BR2_PACKAGE_SYSTEMD_RESOLVED is not set
+# BR2_PACKAGE_SYSTEMD_TIMESYNCD is not set
+# BR2_PACKAGE_SYSTEMD_HOSTNAMED is not set
+# BR2_PACKAGE_SYSTEMD_MYHOSTNAME is not set
+# BR2_PACKAGE_SYSTEMD_HWDB is not set
+# BR2_PACKAGE_SYSTEMD_RANDOMSEED is not set
+# BR2_PACKAGE_SYSTEMD_PSTORE is not set
+# BR2_PACKAGE_SYSTEMD_VCONSOLE is not set
+
+BR2_PACKAGE_LIVI_APPLIANCE=y
+# local PCM5102A output: PulseAudio's first (default) sink is the DAC and
+# rawlink-wait runs with the microphone uplink only
+BR2_PACKAGE_LIVI_APPLIANCE_PCM5102A=y
+BR2_PACKAGE_LIVI_APPLIANCE_DEBUG=y
+# the H616 video engine (cedrus) and Mali-G31 (panfrost) load at boot:
+# /dev/media0 and /dev/dri/renderD128 exist before LIVI and weston start
+BR2_PACKAGE_LIVI_APPLIANCE_GPU=y
+# LIVI's media hosts feed their pipelines through appsrc (see the release
+# defconfig); without base's "app" plugin every session shows LIVI's UI only.
+BR2_PACKAGE_GST1_PLUGINS_BASE_PLUGIN_APP=y
+# videorate caps LIVI's projection at the 24 fps the MUSB link carries (see
+# the release defconfig).
+BR2_PACKAGE_GST1_PLUGINS_BASE_PLUGIN_VIDEORATE=y
+# GStreamer's videoconvert is the video path's only CPU-heavy step: with the
+# nested compositor on llvmpipe/pixman the hardware decoder's NV12 frames are
+# converted to the sink's shm BGRx. Without ORC that conversion runs the
+# scalar C path (~170 ms per 800x480 frame, ~6 fps, verified on the board);
+# ORC gives it the SIMD kernels (the same conversion becomes a few ms).
+BR2_PACKAGE_ORC=y
+# the H616 video engine (cedrus) needs the v4l2 stateless decoders (see the
+# release defconfig); the plugin is inert until /dev/media0 exists
+BR2_PACKAGE_GST1_PLUGINS_BAD_PLUGIN_V4L2CODECS=y
+# LIVI-Lite's CarPlay stack (livi-cp) links OpenSSL on Linux, so the image
+# carries the libraries it links against.
+BR2_PACKAGE_OPENSSL=y
+BR2_PACKAGE_LIBOPENSSL=y
+# UWE5622 Wi-Fi/BT (out-of-tree modules + wcnmodem.bin + hciattach_opi service);
+# wpa_supplicant joins networks for bench work, hostapd (via livi-appliance)
+# serves the phone-facing AP, hciattach_opi (sprd protocol) binds /dev/ttyBT0
+BR2_PACKAGE_UWE5622=y
+BR2_PACKAGE_WPA_SUPPLICANT=y
+BR2_PACKAGE_BLUEZ5_UTILS_TOOLS=y
+# weston 15's headless backend links pango (text in the debug/headless
+# path); the Electron image had it in via GTK, the native image needs it explicit
+BR2_PACKAGE_PANGO=y
+BR2_PACKAGE_MESA3D=y
+# Same as the release image: panfrost + softpipe, no LLVM/llvmpipe (the
+# boot-time measurement must be the release shape, and libLLVM is 65 MB of
+# squashfs reads for a driver the board never selects; see the release
+# defconfig).
+BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_SOFTPIPE=y
+BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_PANFROST=y
+BR2_PACKAGE_MESA3D_OPENGL_EGL=y
+BR2_PACKAGE_MESA3D_OPENGL_ES=y
+BR2_PACKAGE_ALSA_UTILS=y
+BR2_PACKAGE_ALSA_UTILS_APLAY=y
+# speaker-test is the one-line DAC bench check in README.md
+BR2_PACKAGE_ALSA_UTILS_SPEAKER_TEST=y
+# the hardware throughput test uses rawlink --test, whose synthetic sources
+# are ffmpeg filters
+BR2_PACKAGE_FFMPEG=y
+# a maintenance shell on the UART
+BR2_PACKAGE_DROPBEAR=y

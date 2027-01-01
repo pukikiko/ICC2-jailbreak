@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: LIVI appliance
+Date: Sun, 13 Dec 2026 00:00:00 +1030
+Subject: [PATCH] arm64: dts: allwinner: h618: add PCM5102A and Bluetooth PCM
+ audio to the Orange Pi Zero 2W
+
+The H616/H618 has no standalone I2S controller.  I2S0 is TDM port 0 inside
+the audio hub, fed through APBIF 0 (DMA request 3), so the PCM5102A card is
+built from the AHUB platform node plus a pcm5102a codec.  MCLK is left off
+(mclk-fs = 0); the DAC modules derive their clocks from BCK.
+
+The onboard UWE5622 Wi-Fi/Bluetooth routes HFP SCO call audio over its PCM
+pins wired to H616 I2S2 (TDM port 2, APBIF 2, DMA request 5) rather than
+over HCI.  The second card, "btpcm", uses PG11-PG14 as I2S2.  On this board
+the UWE5622 is the PCM master (256 kHz BCLK, 8 kHz LRCK, 16-bit stereo
+slots), so the SoC is the bit/frame consumer (frame-master and
+bitclock-master point at the codec node), slot-width is 16, and frame sync
+is inverted to align the controller's LRCK edge with AHUB slot 0.  Userspace
+(LIVI's HFP helper) captures caller audio from it and plays the microphone
+uplink to it (mono duplicated into both slots) while the SCO socket carries
+only call signalling/lifetime.
+
+PCM5102A wiring on the 40-pin header (definitive, see
+reference/pcm5102a-pinout.md):
+  5V pin 2/4 -> DAC VIN, GND pin 6 -> DAC GND,
+  pin 12 (PI1 / PCM_CLK / I2S0_BCLK) -> DAC BCK,
+  pin 35 (PI2 / PCM_FS / I2S0_LRCK)  -> DAC LCK/LRCK,
+  pin 40 (PI3 / PCM_DOUT / I2S0_DOUT0) -> DAC DIN,
+  DAC SCK -> GND (module SCK=GND jumper) for internal PLL with mclk-fs=0.
+  Optional MCLK: open SCK=GND, wire pin 29 (PI0 / I2S0_MCLK) -> DAC SCK
+  and set soundcard-mach,mclk-fs = <256>.
+  Pin 38 (PI4 / PCM_DIN / I2S0_DIN0) is the SoC data input and is unused.
+
+UWE5622 Bluetooth PCM (fixed board nets, not on the header):
+  PG11 BT-PCM-CLK  -> H_I2S2_BCLK (input to SoC; BT master)
+  PG12 BT-PCM-SYNC -> H_I2S2_LRCK (input to SoC; BT master)
+  PG13 BT-PCM-DIN  -> H_I2S2_DOUT0 (SoC -> BT)
+  PG14 BT-PCM-DOUT -> H_I2S2_DIN0  (BT -> SoC)
+
+Signed-off-by: LIVI appliance
+---
+diff --git a/arch/arm64/boot/dts/allwinner/sun50i-h618-orangepi-zero2w.dts b/arch/arm64/boot/dts/allwinner/sun50i-h618-orangepi-zero2w.dts
+--- a/arch/arm64/boot/dts/allwinner/sun50i-h618-orangepi-zero2w.dts
++++ b/arch/arm64/boot/dts/allwinner/sun50i-h618-orangepi-zero2w.dts
+@@ -222,3 +222,176 @@
+ 	usb1_vbus-supply = <&reg_vcc5v>;
+ 	status = "okay";
+ };
++
++/*
++ * I2S audio on the 40-pin header and the onboard UWE5622 Bluetooth PCM.
++ * The H616/H618 has no standalone I2S controller: I2S0 is TDM port 0 inside
++ * the audio hub, fed through APBIF 0 (DMA request 3), and I2S2 is TDM port 2
++ * through APBIF 2 (DMA request 5).
++ *
++ * PCM5102A DAC: PI1 BCK pin 12, PI2 LRCK pin 35, PI3 DIN pin 40,
++ * 5V pin 2/4, GND pin 6; tie DAC SCK to GND (internal PLL).  MCLK is left
++ * off (mclk-fs = 0); the DAC derives its clocks from BCK.
++ *
++ * UWE5622 Bluetooth PCM (fixed board nets): PG11 BT-PCM-CLK / I2S2_BCLK,
++ * PG12 BT-PCM-SYNC / I2S2_LRCK, PG13 BT-PCM-DIN / I2S2_DOUT0 (SoC -> BT),
++ * PG14 BT-PCM-DOUT / I2S2_DIN0 (BT -> SoC).  The UWE5622 is the PCM master
++ * (256 kHz BCLK / 8 kHz LRCK, 16-bit stereo-framed slots), so the SoC is
++ * the bit/frame consumer; frame sync is inverted because the controller's
++ * LRCK edge is opposite the AHUB's slot-0 edge.  HFP CVSD call audio uses
++ * the "btpcm" card at 8 kHz mono S16_LE.
++ */
++&{/soc} {
++	ahub_dam_plat: ahub-dam-plat@5097000 {
++		#sound-dai-cells = <0>;
++		compatible = "allwinner,sunxi-snd-plat-ahub_dam";
++		reg = <0x05097000 0x1000>;
++		resets = <&ccu RST_BUS_AUDIO_HUB>;
++		clocks = <&ccu CLK_AUDIO_CODEC_1X>,
++			 <&ccu CLK_AUDIO_CODEC_4X>,
++			 <&ccu CLK_AUDIO_HUB>,
++			 <&ccu CLK_BUS_AUDIO_HUB>;
++		clock-names = "clk_pll_audio", "clk_pll_audio_4x",
++			      "clk_audio_hub", "clk_bus_audio_hub";
++		status = "okay";
++	};
++
++	ahub0_plat: ahub0-plat {
++		#sound-dai-cells = <0>;
++		compatible = "allwinner,sunxi-snd-plat-ahub";
++		apb_num = <0>;
++		dmas = <&dma 3>, <&dma 3>;
++		dma-names = "tx", "rx";
++		playback_cma = <128>;
++		capture_cma = <128>;
++		tx_fifo_size = <128>;
++		rx_fifo_size = <128>;
++		tdm_num = <0>;
++		tx_pin = <0>;
++		rx_pin = <0>;
++		pinctrl-names = "default", "sleep";
++		pinctrl_used;
++		pinctrl-0 = <&ahub_daudio0_pins_a>, <&ahub_daudio0_pins_b>,
++			    <&ahub_daudio0_pins_c>;
++		pinctrl-1 = <&ahub_daudio0_pins_d>;
++		status = "okay";
++	};
++
++	/*
++	 * Bluetooth HFP call audio.  The UWE5622 routes SCO over its PCM pins
++	 * (I2S2) instead of HCI, and drives BCLK/LRCK as the PCM master, so
++	 * this card runs the SoC as slave on 16-bit slots with inverted frame
++	 * sync.  Userspace needs it as the call audio path.
++	 */
++	ahub2_plat: ahub2-plat {
++		#sound-dai-cells = <0>;
++		compatible = "allwinner,sunxi-snd-plat-ahub";
++		apb_num = <2>;
++		dmas = <&dma 5>, <&dma 5>;
++		dma-names = "tx", "rx";
++		playback_cma = <128>;
++		capture_cma = <128>;
++		tx_fifo_size = <128>;
++		rx_fifo_size = <128>;
++		tdm_num = <2>;
++		tx_pin = <0>;
++		rx_pin = <0>;
++		pinctrl-names = "default", "sleep";
++		pinctrl_used;
++		pinctrl-0 = <&ahub_daudio2_pins_a>;
++		pinctrl-1 = <&ahub_daudio2_pins_d>;
++		status = "okay";
++	};
++};
++
++&pio {
++	ahub_daudio0_pins_a: ahub-daudio0-pins-a {
++		pins = "PI0", "PI1", "PI2";
++		function = "i2s0";
++		drive-strength = <20>;
++		bias-disable;
++	};
++
++	ahub_daudio0_pins_b: ahub-daudio0-pins-b {
++		pins = "PI3";
++		function = "i2s0_dout0";
++		drive-strength = <20>;
++		bias-disable;
++	};
++
++	ahub_daudio0_pins_c: ahub-daudio0-pins-c {
++		pins = "PI4";
++		function = "i2s0_din0";
++		drive-strength = <20>;
++		bias-disable;
++	};
++
++	ahub_daudio0_pins_d: ahub-daudio0-pins-d {
++		pins = "PI0", "PI1", "PI2", "PI3", "PI4";
++		function = "gpio_in";
++		bias-disable;
++	};
++
++	ahub_daudio2_pins_a: ahub-daudio2-pins-a {
++		pins = "PG11", "PG12", "PG13", "PG14";
++		function = "i2s2";
++		drive-strength = <20>;
++		bias-disable;
++	};
++
++	ahub_daudio2_pins_d: ahub-daudio2-pins-d {
++		pins = "PG11", "PG12", "PG13", "PG14";
++		function = "gpio_in";
++		bias-disable;
++	};
++};
++
++/ {
++	pcm5102a: pcm5102a-codec {
++		#sound-dai-cells = <0>;
++		compatible = "ti,pcm5102a";
++	};
++
++	ahub0_mach: ahub0-mach {
++		compatible = "allwinner,sunxi-snd-mach";
++		soundcard-mach,name = "pcm5102a";
++		soundcard-mach,format = "i2s";
++		soundcard-mach,frame-master = <&ahub0_cpu>;
++		soundcard-mach,bitclock-master = <&ahub0_cpu>;
++		soundcard-mach,playback-only;
++		soundcard-mach,slot-num = <2>;
++		soundcard-mach,slot-width = <32>;
++		status = "okay";
++
++		ahub0_cpu: soundcard-mach,cpu {
++			sound-dai = <&ahub0_plat>;
++			soundcard-mach,pll-fs = <4>;
++			soundcard-mach,mclk-fs = <0>;
++		};
++
++		soundcard-mach,codec {
++			sound-dai = <&pcm5102a>;
++		};
++	};
++
++	ahub2_mach: ahub2-mach {
++		compatible = "allwinner,sunxi-snd-mach";
++		soundcard-mach,name = "btpcm";
++		soundcard-mach,format = "i2s";
++		soundcard-mach,frame-inversion;
++		soundcard-mach,frame-master = <&ahub2_codec>;
++		soundcard-mach,bitclock-master = <&ahub2_codec>;
++		soundcard-mach,slot-num = <2>;
++		soundcard-mach,slot-width = <16>;
++		status = "okay";
++
++		ahub2_cpu: soundcard-mach,cpu {
++			sound-dai = <&ahub2_plat>;
++			soundcard-mach,pll-fs = <4>;
++			soundcard-mach,mclk-fs = <256>;
++		};
++
++		ahub2_codec: soundcard-mach,codec {
++		};
++	};
++};

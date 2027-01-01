@@ -10,7 +10,8 @@
 #
 # hardware caveats that make this image incomplete for wireless use are
 # documented in README.md ("Needs a decision"): the UWE5622 Wi-Fi/BT has no
-# mainline driver, and neither has the H618 I2S the PCM5102A needs.
+# mainline driver.  The H618 I2S DAC needs the out-of-tree AHUB driver and is
+# built by the separate orangepi_zero2w_pcm5102a image.
 
 BR2_aarch64=y
 BR2_TOOLCHAIN_BUILDROOT_GLIBC=y

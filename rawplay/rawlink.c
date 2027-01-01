@@ -385,7 +385,8 @@ static const char *stream_usage(void)
            "       [--width N] [--height N] [--fps N] [--window N] [--seconds S]\n"
            "       [--events FILE] [--stats] [--no-inject] [--no-chunked] [--flip]\n"
            "       [--no-bands] [--no-delta]\n"
-           "       [--audio] [--audio-test] [--audio-in FIFO|--audio-cmd CMD] [--audio-out FIFO]\n";
+           "       [--audio] [--audio-test] [--audio-in FIFO|--audio-cmd CMD] [--audio-out FIFO]\n"
+           "       (--audio-out without --audio is the microphone uplink only)\n";
 }
 
 static const char *gadget_usage(void)
@@ -402,7 +403,8 @@ static const char *run_usage(void)
            "       [--fps N] [--window N] [--seconds S] [--events FILE] [--stats]\n"
            "       [--no-inject] [--no-chunked] [--flip] [--dry-run] [--dump-descriptors]\n"
            "       [--no-bands] [--no-delta]\n"
-           "       [--audio] [--audio-test] [--audio-in FIFO|--audio-cmd CMD] [--audio-out FIFO]\n";
+           "       [--audio] [--audio-test] [--audio-in FIFO|--audio-cmd CMD] [--audio-out FIFO]\n"
+           "       (--audio-out without --audio is the microphone uplink only)\n";
 }
 
 /* ---- input injection: the weston-touch module's socket (wayland, no x11) ----------------- */
@@ -899,7 +901,7 @@ static void window_reset(struct stream *s, const char *why, unsigned seq)
      * heartbeat, so the caps come back a moment later; until then only whole pictures. */
     s->caps = 0;
     s->mode_pending = 1;
-    if (s->audio_ready && s->cfg->audio) {
+    if (s->audio_ready && (s->cfg->audio || s->cfg->audio_out)) {
         s->audio_cfg_pending = 1;
         s->audio_next_at = now_sec();
     }
@@ -961,17 +963,20 @@ static void handle_li(struct stream *s, const unsigned char *m, size_t n)
             s->audio_pending_len = 0;
         }
         s->audio_ready = 1;
-        if (s->cfg->audio && fmt == AUDIO_IN_FORMAT && rate == AUDIO_IN_RATE &&
+        if ((s->cfg->audio || s->cfg->audio_out) &&
+            fmt == AUDIO_IN_FORMAT && rate == AUDIO_IN_RATE &&
             channels == AUDIO_IN_CHANNELS && chunk_ms == AUDIO_IN_CHUNK_MS) {
             /* the unit advertises this every second. repeat the config every time, the
              * same one-second heartbeat the README describes: if the first cfg was lost
              * or the unit's PCM device was not ready yet, playback still starts later.
-             * the unit treats a repeat as a no-op while it is running. */
+             * the unit treats a repeat as a no-op while it is running. this handshake is
+             * also what starts the unit's microphone, so a mic-only client still sends
+             * it. */
             s->audio_cfg_pending = 1;
             if (!was_ready) {
                 s->audio_next_at = now;
             }
-        } else if (s->cfg->audio) {
+        } else if (s->cfg->audio || s->cfg->audio_out) {
             slogf("rawstream: unit microphone format %u %u Hz %u ch %u ms is not supported",
                   fmt, rate, channels, chunk_ms);
         }
@@ -1587,7 +1592,7 @@ static void queue_audio(struct stream *s, const unsigned char *pcm, size_t len)
 
 static void mic_write(struct stream *s, const unsigned char *pcm, size_t len)
 {
-    if (!s->cfg->audio || !s->cfg->audio_out) {
+    if (!s->cfg->audio_out) {
         return;
     }
     if (s->mic_fd < 0) {
@@ -4073,7 +4078,8 @@ static int parse_args(int argc, char **argv, struct cfg *c, int allow_gadget)
             c->audio = 1;
             c->audio_cmd = v;
         } else if ((v = opt_arg(argc, argv, &i, "--audio-out"))) {
-            c->audio = 1;
+            /* microphone only: leave c->audio off so no downstream PCM is read,
+             * captured or sent, but still answer the unit's audio handshake */
             c->audio_out = v;
         } else if ((v = opt_arg(argc, argv, &i, "--file"))) {
             c->file = v;

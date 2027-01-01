@@ -17,6 +17,18 @@ mkdir -p "$RUNDIR" "$AUDIODIR"
 chown pulse:pulse "$AUDIODIR"
 SINKS="$RUNDIR/livi-sinks.pa"
 
+# systemd-udev-trigger is masked on the appliance (it costs seconds of boot
+# time for built-in devices), so the ALSA nodes created by devtmpfs at boot
+# never get the normal udev ownership/mode: they stay root:root 0600 and the
+# PulseAudio daemon, which drops to the pulse user (group audio), cannot open
+# the PCM. Apply the sound udev rule's effective permissions here instead, for
+# every existing ALSA character device and for the control node.
+for f in /dev/snd/*; do
+    [ -c "$f" ] || continue
+    chgrp audio "$f" 2>/dev/null || true
+    chmod 660 "$f" 2>/dev/null || true
+done
+
 # find the simple-audio-card bond to the PCM5102A. the codec has no control
 # bus, so the card is named by the machine driver; match the names the board
 # DT patch uses, and accept any card that mentions pcm5102 or livi

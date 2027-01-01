@@ -45,6 +45,22 @@ config BR2_PACKAGE_LIVI_APPLIANCE
 
 if BR2_PACKAGE_LIVI_APPLIANCE
 
+config BR2_PACKAGE_LIVI_APPLIANCE_PCM5102A
+    bool "local PCM5102A I2S audio output"
+    help
+      Output LIVI's playback on a PCM5102A I2S DAC instead of forwarding
+      the default sink to the car over rawlink.  The microphone uplink to
+      the car is kept: rawlink still sends the unit's audio handshake and
+      writes its LI_AUDIO chunks to the car-mic pipe, but it no longer
+      captures the default sink's monitor for the downstream LR_AUDIO
+      stream.
+
+      The board kernel and device tree must provide the pcm5102a card;
+      use one of the orangepi_zero2w_pcm5102a defconfigs, which also add
+      the AHUB driver patches and the I2S0 pin group.  livi-pulse already
+      makes the first ALSA card whose name mentions pcm5102 the default
+      PulseAudio sink.
+
 config BR2_PACKAGE_LIVI_APPLIANCE_DEBUG
     bool "debug image (serial console, initcall_debug, dropbear)"
     help

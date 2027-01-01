@@ -25,9 +25,10 @@ LIVI_LITE_LICENSE_FILES = LICENSE
 # is the software decoder fallback (avdec_h264/h265), which is what a
 # headless appliance without a V4L2/VA-API decoder uses. openssl is livi-cp's
 # Linux TLS stack (the manifest's probe list only checks the runtime side).
+# alsa-lib is what the helper's Linux Bluetooth PCM call path links against.
 LIVI_LITE_DEPENDENCIES = host-rustc host-pkgconf host-cmake openssl \
 	gstreamer1 gst1-plugins-base gst1-plugins-good gst1-plugins-bad \
-	gst1-libav wayland libxkbcommon
+	gst1-libav wayland libxkbcommon alsa-lib
 
 # Build all four workspaces with the target cargo from the Rust distribution
 # and stage the installed layout. CARGO_HOME is the same shared dir the cargo

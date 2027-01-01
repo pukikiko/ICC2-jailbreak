@@ -2,13 +2,17 @@
 # Build the appliance image with one command per board. Fetches and pins
 # Buildroot, adds this br2-external tree, loads the defconfig and builds.
 #
-# usage: scripts/build.sh BOARD [debug]
+# usage: scripts/build.sh BOARD [VARIANT]
 #   BOARD   qemu | orangepi_zero2w
-#   debug   use the *_debug defconfig (serial console, dropbear, ffmpeg)
+#   VARIANT release (default), debug, pcm5102a, pcm5102a-debug
 #
 # results:
-#   qemu             -> build/qemu/images/{Image,disk.img}
-#   orangepi_zero2w  -> build/orangepi_zero2w/images/sdcard.img
+#   qemu                       -> build/qemu/images/{Image,disk.img}
+#   orangepi_zero2w            -> build/orangepi_zero2w/images/sdcard.img
+#   orangepi_zero2w debug      -> build/orangepi_zero2w-debug/images/sdcard.img
+#   orangepi_zero2w pcm5102a   -> build/orangepi_zero2w-pcm5102a/images/sdcard.img
+#   orangepi_zero2w pcm5102a-debug
+#                              -> build/orangepi_zero2w-pcm5102a-debug/images/sdcard.img
 set -eu
 
 # Pinned release. 2026.08.1 is the current stable bugfix release of 2026.08
@@ -27,7 +31,7 @@ BUILD="$ROOT/build"
 DL="$BUILD/downloads"
 SRC="$BUILD/buildroot-$BR_VERSION"
 
-[ $# -ge 1 ] || { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 BOARD=$1
 VARIANT=${2:-release}
 
@@ -37,13 +41,28 @@ case "$BOARD" in
         OUT="$BUILD/qemu"
         ;;
     orangepi_zero2w)
-        if [ "$VARIANT" = debug ]; then
-            DEFCONFIG=orangepi_zero2w_debug_defconfig
-            OUT="$BUILD/orangepi_zero2w-debug"
-        else
-            DEFCONFIG=orangepi_zero2w_defconfig
-            OUT="$BUILD/orangepi_zero2w"
-        fi
+        case "$VARIANT" in
+            release)
+                DEFCONFIG=orangepi_zero2w_defconfig
+                OUT="$BUILD/orangepi_zero2w"
+                ;;
+            debug)
+                DEFCONFIG=orangepi_zero2w_debug_defconfig
+                OUT="$BUILD/orangepi_zero2w-debug"
+                ;;
+            pcm5102a)
+                DEFCONFIG=orangepi_zero2w_pcm5102a_defconfig
+                OUT="$BUILD/orangepi_zero2w-pcm5102a"
+                ;;
+            pcm5102a-debug|debug-pcm5102a)
+                DEFCONFIG=orangepi_zero2w_pcm5102a_debug_defconfig
+                OUT="$BUILD/orangepi_zero2w-pcm5102a-debug"
+                ;;
+            *)
+                echo "unknown variant: $VARIANT (release | debug | pcm5102a | pcm5102a-debug)" >&2
+                exit 2
+                ;;
+        esac
         ;;
     *)
         echo "unknown board: $BOARD (qemu | orangepi_zero2w)" >&2

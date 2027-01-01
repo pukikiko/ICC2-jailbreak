@@ -4,8 +4,9 @@
 # and DRM support; this pins the gadget stack and the pieces it leaves out.
 #
 # VERIFY notes are in README.md ("Needs a decision"): the H618's Wi-Fi/BT
-# (Unisoc UWE5622) and its I2S DAC have no mainline drivers, so no wireless
-# or PCM5102A driver is enabled here.
+# (Unisoc UWE5622) has no mainline driver, so no wireless driver is enabled
+# here.  The PCM5102A image adds linux-pcm5102a.fragment plus the AHUB driver
+# patches from kernel-patches-pcm5102a; the default image leaves both off.
 CONFIG_USB_GADGET=y
 CONFIG_USB_LIBCOMPOSITE=y
 CONFIG_USB_CONFIGFS=y

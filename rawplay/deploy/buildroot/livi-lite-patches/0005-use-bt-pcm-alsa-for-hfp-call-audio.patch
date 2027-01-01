@@ -1,0 +1,502 @@
+diff --git a/native/crates/livi-helper-stack/src/sco.rs b/native/crates/livi-helper-stack/src/sco.rs
+index 367117d..95d3ac2 100644
+--- a/native/crates/livi-helper-stack/src/sco.rs
++++ b/native/crates/livi-helper-stack/src/sco.rs
+@@ -6,12 +6,17 @@ use std::collections::VecDeque;
+ use std::io::{Read, Write};
+ use std::os::unix::net::{UnixListener, UnixStream};
+ use std::path::Path;
++#[cfg(target_os = "linux")]
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+ use livi_core_proto::aa_events::AaHelperEvent;
+ use livi_output_proto::feed::{self as feedproto, Framer};
+ 
+ const MIC_BACKLOG: usize = 8000 * 2;
++/// HFP CVSD call audio is 8 kHz mono S16_LE on both SCO and the BT PCM bus.
++#[cfg(target_os = "linux")]
++const CALL_FRAMES: usize = 160; // 20 ms at 8 kHz
+ 
+ #[derive(Clone, Default)]
+ pub struct ScoSink(Arc<Mutex<Option<(String, u32)>>>);
+@@ -79,26 +84,7 @@ impl<'a> Call<'a> {
+     }
+ 
+     fn caller(&mut self, pcm: &[u8]) {
+-        let target = self.sink.get();
+-        if self
+-            .downlink
+-            .as_ref()
+-            .is_some_and(|d| Some(&d.target) != target.as_ref())
+-        {
+-            self.downlink = None;
+-        }
+-        if self.downlink.is_none()
+-            && let Some(t) = target
+-        {
+-            self.downlink = open_downlink(t);
+-        }
+-        if let Some(d) = self.downlink.as_mut() {
+-            let record = feedproto::encode(feedproto::KIND_AUDIO, d.target.1, now_ns(), pcm);
+-            if d.sock.write_all(&record).is_err() {
+-                eprintln!("[sco] feed gone");
+-                self.downlink = None;
+-            }
+-        }
++        send_caller(self.sink, &mut self.downlink, pcm);
+     }
+ 
+     fn listen(&mut self) {
+@@ -146,6 +132,28 @@ impl<'a> Call<'a> {
+     }
+ }
+ 
++fn send_caller(sink: &ScoSink, downlink: &mut Option<Downlink>, pcm: &[u8]) {
++    let target = sink.get();
++    if downlink
++        .as_ref()
++        .is_some_and(|d| Some(&d.target) != target.as_ref())
++    {
++        *downlink = None;
++    }
++    if downlink.is_none()
++        && let Some(t) = target
++    {
++        *downlink = open_downlink(t);
++    }
++    if let Some(d) = downlink.as_mut() {
++        let record = feedproto::encode(feedproto::KIND_AUDIO, d.target.1, now_ns(), pcm);
++        if d.sock.write_all(&record).is_err() {
++            eprintln!("[sco] feed gone");
++            *downlink = None;
++        }
++    }
++}
++
+ fn now_ns() -> u64 {
+     std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+@@ -182,6 +190,12 @@ pub fn call(
+     sink: &ScoSink,
+ ) {
+     announce(events, true, link.mtu);
++    #[cfg(target_os = "linux")]
++    if let Some((playback, capture)) = alsa::open_pair() {
++        bridge_alsa(link, mic, sink, playback, capture);
++        announce(events, false, link.mtu);
++        return;
++    }
+     bridge(link, mic, sink);
+     announce(events, false, link.mtu);
+ }
+@@ -198,6 +212,409 @@ fn bridge(link: &livi_hfp::sco::Link, mic: &UnixListener, sink: &ScoSink) {
+     }
+ }
+ 
++/// Two-byte aligned S16_LE frame buffer for the ALSA PCM calls.
++#[cfg(target_os = "linux")]
++#[repr(align(2))]
++struct CallBuffer<const N: usize>([u8; N]);
++
++#[cfg(target_os = "linux")]
++impl<const N: usize> Default for CallBuffer<N> {
++    fn default() -> Self {
++        Self([0; N])
++    }
++}
++
++/// On boards where the Bluetooth controller routes SCO over its PCM/I2S pins
++/// instead of HCI (UWE5622 on the Orange Pi Zero 2W), the SCO socket still
++/// connects and bounds the call, but carries no audio.  Use the "btpcm" ALSA
++/// card for the caller downlink and microphone uplink while watching the SCO
++/// socket for hang-up.  On any board without that card, `open_pair` returns
++/// None and the old SCO-socket bridge runs unchanged.
++#[cfg(target_os = "linux")]
++fn bridge_alsa(
++    link: &livi_hfp::sco::Link,
++    mic: &UnixListener,
++    sink: &ScoSink,
++    playback: alsa::Pcm,
++    capture: alsa::Pcm,
++) {
++    let stop = Arc::new(AtomicBool::new(false));
++    let capture_stop = stop.clone();
++    let capture_sink = sink.clone();
++    let capture_thread = match std::thread::Builder::new()
++        .name("livi-sco-pcm".into())
++        .spawn(move || {
++            let mut downlink = None;
++            let mut buf = CallBuffer::<{ CALL_FRAMES * 2 }>::default();
++            while !capture_stop.load(Ordering::Relaxed) {
++                match capture.read(&mut buf.0) {
++                    Ok(0) => {}
++                    Ok(frames) => {
++                        let end = frames * capture.frame_bytes();
++                        send_caller(&capture_sink, &mut downlink, &buf.0[..end]);
++                    }
++                    Err(e) => {
++                        if !capture_stop.load(Ordering::Relaxed) {
++                            eprintln!("[sco] bt pcm capture: {e}");
++                        }
++                        break;
++                    }
++                }
++            }
++        }) {
++        Ok(handle) => handle,
++        Err(e) => {
++            eprintln!("[sco] bt pcm capture thread: {e}");
++            return;
++        }
++    };
++
++    let mut call = Call::new(sink, mic);
++    let mut mono = CallBuffer::<{ CALL_FRAMES * 2 }>::default();
++    let mut stereo = CallBuffer::<{ CALL_FRAMES * 4 }>::default();
++    while !alsa::link_closed(link) {
++        call.listen();
++        call.fill(&mut mono.0);
++        // The UWE5622's PCM port is a two-slot 16-bit interface; duplicate the
++        // mono uplink into both slots so the controller sees the same sample
++        // on left and right, as it does on its downlink.
++        for (sample, frame) in mono.0.chunks_exact(2).zip(stereo.0.chunks_exact_mut(4)) {
++            frame[..2].copy_from_slice(sample);
++            frame[2..].copy_from_slice(sample);
++        }
++        if let Err(e) = playback.write_all(&stereo.0) {
++            if !alsa::link_closed(link) {
++                eprintln!("[sco] bt pcm playback: {e}");
++            }
++            break;
++        }
++    }
++    stop.store(true, Ordering::Relaxed);
++    drop(playback);
++    if capture_thread.join().is_err() {
++        eprintln!("[sco] bt pcm capture thread panicked");
++    }
++}
++
++#[cfg(target_os = "linux")]
++mod alsa {
++    use std::ffi::CString;
++    use std::io;
++    use std::os::fd::AsRawFd;
++    use std::ptr;
++
++    use libc::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
++
++    const SND_PCM_STREAM_PLAYBACK: c_int = 0;
++    const SND_PCM_STREAM_CAPTURE: c_int = 1;
++    const SND_PCM_FORMAT_S16_LE: c_int = 2;
++    const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
++    const SCO_RATE: c_uint = 8000;
++    /// 80 ms of buffer, four 20 ms periods, to absorb scheduling jitter.
++    const CALL_LATENCY_US: c_uint = 80_000;
++    const CARD_ID: &str = "btpcm";
++
++    #[repr(C)]
++    struct SndPcm {
++        _private: [u8; 0],
++    }
++
++    #[repr(C)]
++    struct SndPcmSwParams {
++        _private: [u8; 0],
++    }
++
++    #[link(name = "asound")]
++    unsafe extern "C" {
++        fn snd_pcm_open(
++            pcm: *mut *mut SndPcm,
++            name: *const c_char,
++            stream: c_int,
++            mode: c_int,
++        ) -> c_int;
++        fn snd_pcm_set_params(
++            pcm: *mut SndPcm,
++            format: c_int,
++            access: c_int,
++            channels: c_uint,
++            rate: c_uint,
++            soft_resample: c_int,
++            latency: c_uint,
++        ) -> c_int;
++        fn snd_pcm_sw_params_malloc(ptr: *mut *mut SndPcmSwParams) -> c_int;
++        fn snd_pcm_sw_params_free(obj: *mut SndPcmSwParams);
++        fn snd_pcm_sw_params_current(
++            pcm: *mut SndPcm,
++            params: *mut SndPcmSwParams,
++        ) -> c_int;
++        fn snd_pcm_sw_params_set_start_threshold(
++            pcm: *mut SndPcm,
++            params: *mut SndPcmSwParams,
++            val: c_ulong,
++        ) -> c_int;
++        fn snd_pcm_sw_params(pcm: *mut SndPcm, params: *mut SndPcmSwParams) -> c_int;
++        fn snd_pcm_prepare(pcm: *mut SndPcm) -> c_int;
++        fn snd_pcm_readi(pcm: *mut SndPcm, buffer: *mut c_void, size: c_ulong) -> c_long;
++        fn snd_pcm_writei(pcm: *mut SndPcm, buffer: *const c_void, size: c_ulong) -> c_long;
++        fn snd_pcm_recover(pcm: *mut SndPcm, err: c_int, silent: c_int) -> c_int;
++        fn snd_pcm_close(pcm: *mut SndPcm) -> c_int;
++    }
++
++    pub struct Pcm {
++        handle: *mut SndPcm,
++        frame_bytes: usize,
++    }
++
++    // SAFETY: a Pcm owns its ALSA handle and is only moved to the one thread
++    // that drives that stream; no two threads use the same handle.
++    unsafe impl Send for Pcm {}
++
++    fn error(rc: c_int) -> io::Error {
++        io::Error::from_raw_os_error(-rc)
++    }
++
++    impl Pcm {
++        pub fn frame_bytes(&self) -> usize {
++            self.frame_bytes
++        }
++
++        fn open(device: &str, capture: bool, channels: c_uint) -> io::Result<Self> {
++            let name = CString::new(device)
++                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
++            let mut handle = ptr::null_mut();
++            let stream = if capture {
++                SND_PCM_STREAM_CAPTURE
++            } else {
++                SND_PCM_STREAM_PLAYBACK
++            };
++            // SAFETY: name is a valid NUL-terminated string and handle is a
++            // writable pointer that snd_pcm_open fills in on success.
++            let rc = unsafe { snd_pcm_open(&mut handle, name.as_ptr(), stream, 0) };
++            if rc < 0 {
++                return Err(error(rc));
++            }
++            // SAFETY: handle is a freshly opened ALSA PCM.
++            let rc = unsafe {
++                snd_pcm_set_params(
++                    handle,
++                    SND_PCM_FORMAT_S16_LE,
++                    SND_PCM_ACCESS_RW_INTERLEAVED,
++                    channels,
++                    SCO_RATE,
++                    1,
++                    CALL_LATENCY_US,
++                )
++            };
++            if rc < 0 {
++                // SAFETY: handle is open and not used after closing it here.
++                unsafe { snd_pcm_close(handle) };
++                return Err(error(rc));
++            }
++            // snd_pcm_set_params sets start_threshold to the whole buffer.
++            // A capture stream started that way fails with EIO on the first
++            // read on the sunxi AHUB; arecord uses threshold 1 instead.
++            if capture {
++                let mut sw = ptr::null_mut();
++                // SAFETY: sw is a writable pointer and the following calls
++                // only use it while it points to allocated sw params.
++                let mut rc = unsafe { snd_pcm_sw_params_malloc(&mut sw) };
++                if rc == 0 {
++                    // SAFETY: handle is open and sw was just allocated.
++                    rc = unsafe { snd_pcm_sw_params_current(handle, sw) };
++                }
++                if rc == 0 {
++                    // SAFETY: handle is open and sw is valid.
++                    rc = unsafe { snd_pcm_sw_params_set_start_threshold(handle, sw, 1) };
++                }
++                if rc == 0 {
++                    // SAFETY: handle is open and sw is valid.
++                    rc = unsafe { snd_pcm_sw_params(handle, sw) };
++                }
++                if !sw.is_null() {
++                    // SAFETY: sw was allocated by snd_pcm_sw_params_malloc
++                    // and is not used after freeing it.
++                    unsafe { snd_pcm_sw_params_free(sw) };
++                }
++                if rc < 0 {
++                    // SAFETY: handle is open and not used after closing it.
++                    unsafe { snd_pcm_close(handle) };
++                    return Err(error(rc));
++                }
++            }
++            // SAFETY: handle is open and configured; prepare puts it in the
++            // state read/write below expect.
++            let rc = unsafe { snd_pcm_prepare(handle) };
++            if rc < 0 {
++                // SAFETY: handle is open and not used after closing it.
++                unsafe { snd_pcm_close(handle) };
++                return Err(error(rc));
++            }
++            Ok(Self {
++                handle,
++                frame_bytes: channels as usize * 2,
++            })
++        }
++
++        /// Read whole S16_LE frames into `buf` and return the frame count.
++        pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
++            let frames = buf.len() / self.frame_bytes;
++            loop {
++                // SAFETY: handle is open and buf is writable for frames
++                // interleaved S16_LE samples.
++                let rc = unsafe {
++                    snd_pcm_readi(self.handle, buf.as_mut_ptr().cast::<c_void>(), frames as c_ulong)
++                };
++                if rc >= 0 {
++                    return Ok(rc as usize);
++                }
++                let code = -(rc as c_int);
++                if code == libc::EINTR || code == libc::EAGAIN {
++                    continue;
++                }
++                // SAFETY: handle is open and code is the negative ALSA error.
++                let rec = unsafe { snd_pcm_recover(self.handle, code, 1) };
++                if rec < 0 {
++                    return Err(error(rec));
++                }
++            }
++        }
++
++        pub fn write_all(&self, mut buf: &[u8]) -> io::Result<()> {
++            while buf.len() >= self.frame_bytes {
++                let frames = buf.len() / self.frame_bytes;
++                // SAFETY: handle is open and buf is readable for frames
++                // interleaved S16_LE samples.
++                let rc = unsafe {
++                    snd_pcm_writei(
++                        self.handle,
++                        buf.as_ptr().cast::<c_void>(),
++                        frames as c_ulong,
++                    )
++                };
++                if rc > 0 {
++                    buf = &buf[rc as usize * self.frame_bytes..];
++                    continue;
++                }
++                if rc == 0 {
++                    continue;
++                }
++                let code = -(rc as c_int);
++                if code == libc::EINTR || code == libc::EAGAIN {
++                    continue;
++                }
++                // SAFETY: handle is open and code is the negative ALSA error.
++                let rec = unsafe { snd_pcm_recover(self.handle, code, 1) };
++                if rec < 0 {
++                    return Err(error(rec));
++                }
++            }
++            Ok(())
++        }
++    }
++
++    impl Drop for Pcm {
++        fn drop(&mut self) {
++            // SAFETY: handle is an open PCM owned by this value.
++            unsafe {
++                snd_pcm_close(self.handle);
++            }
++        }
++    }
++
++    fn device() -> Option<String> {
++        if let Ok(dev) = std::env::var("LIVI_SCO_ALSA") {
++            let dev = dev.trim();
++            if !dev.is_empty() {
++                return Some(dev.to_owned());
++            }
++        }
++        let cards = std::fs::read_to_string("/proc/asound/cards").ok()?;
++        for line in cards.lines() {
++            let Some(open) = line.find('[') else {
++                continue;
++            };
++            let Some(close) = line[open..].find(']') else {
++                continue;
++            };
++            let id = line[open + 1..open + close].trim();
++            if !id.eq_ignore_ascii_case(CARD_ID) {
++                continue;
++            }
++            let index = line[..open].trim();
++            if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) {
++                return Some(format!("hw:{index}"));
++            }
++        }
++        None
++    }
++
++    pub fn open_pair() -> Option<(Pcm, Pcm)> {
++        let dev = device()?;
++        // Playback is stereo (mono duplicated by the caller) because the
++        // UWE5622 presents a two-slot 16-bit PCM port; capture is mono.
++        let playback = match Pcm::open(&dev, false, 2) {
++            Ok(pcm) => pcm,
++            Err(e) => {
++                eprintln!("[sco] ALSA {dev} playback: {e}");
++                return None;
++            }
++        };
++        let capture = match Pcm::open(&dev, true, 1) {
++            Ok(pcm) => pcm,
++            Err(e) => {
++                eprintln!("[sco] ALSA {dev} capture: {e}");
++                return None;
++            }
++        };
++        println!("[sco] call audio uses ALSA card {CARD_ID} ({dev})");
++        Some((playback, capture))
++    }
++
++    /// True once the SCO socket has no peer or unread SCO data is present.
++    /// The PCM path consumes no SCO data, so a readable socket whose recv
++    /// returns 0 (or an error) is the call ending; any packets are drained.
++    pub fn link_closed(link: &livi_hfp::sco::Link) -> bool {
++        let mut pfd = libc::pollfd {
++            fd: link.fd.as_raw_fd(),
++            events: libc::POLLIN,
++            revents: 0,
++        };
++        // SAFETY: pfd is a valid pollfd and nfds is 1.
++        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
++        if rc <= 0 {
++            return false;
++        }
++        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
++            return true;
++        }
++        if pfd.revents & libc::POLLIN == 0 {
++            return false;
++        }
++        let mut packet = [0u8; livi_hfp::sco::MAX_PACKET];
++        // SAFETY: link.fd is open for the call, packet is writable for
++        // packet.len() bytes, and MSG_DONTWAIT keeps recv non-blocking.
++        let n = unsafe {
++            libc::recv(
++                link.fd.as_raw_fd(),
++                packet.as_mut_ptr().cast(),
++                packet.len(),
++                libc::MSG_DONTWAIT,
++            )
++        };
++        if n == 0 {
++            return true;
++        }
++        if n < 0 {
++            let e = std::io::Error::last_os_error();
++            return !matches!(
++                e.kind(),
++                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
++            );
++        }
++        false
++    }
++}
++
+ #[cfg(target_os = "linux")]
+ pub fn serve(mic: std::path::PathBuf, events: crate::livi_sock::Broadcaster, sink: ScoSink) {
+     std::thread::spawn(move || linux::run(&mic, events, sink));

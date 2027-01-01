@@ -31,6 +31,14 @@ define LIVI_APPLIANCE_INSTALL_TARGET_CMDS
         $(TARGET_DIR)/usr/lib/livi/livi-markers
     $(INSTALL) -D -m 0755 $(LIVI_APPLIANCE_PKGDIR)/files/livi-pulse \
         $(TARGET_DIR)/usr/lib/livi/livi-pulse
+    # where LIVI's playback goes: the default image forwards the default sink
+    # to the car through rawlink; the PCM5102A image keeps it local and only
+    # sends the microphone uplink.
+    $(INSTALL) -D -m 0644 $(LIVI_APPLIANCE_PKGDIR)/files/audio-output.rawlink \
+        $(TARGET_DIR)/etc/livi/audio-output
+    $(if $(BR2_PACKAGE_LIVI_APPLIANCE_PCM5102A),$(INSTALL) -D -m 0644 \
+        $(LIVI_APPLIANCE_PKGDIR)/files/audio-output.dac \
+        $(TARGET_DIR)/etc/livi/audio-output)
     $(INSTALL) -D -m 0755 $(LIVI_APPLIANCE_PKGDIR)/files/sudo-shim \
         $(TARGET_DIR)/usr/bin/sudo
     $(INSTALL) -D -m 0755 $(LIVI_APPLIANCE_PKGDIR)/files/nmcli-shim \

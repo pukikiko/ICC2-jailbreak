@@ -104,11 +104,47 @@ def main():
         hz = zc / 2 / (len(rx2_data) / 176400)
         check('playback-only downlink is the 1 kHz test tone', 900 <= hz <= 1100,
               f'{hz:.0f} Hz')
+
+    # Mic-only: --audio-out without --audio keeps the LI_AUDIO handshake and the
+    # microphone uplink, but never sends downstream PCM.  The PCM5102A image uses
+    # this so the car keeps its microphone while LIVI's playback stays local.
+    sock3 = os.path.join(tmp, 'mic-only.sock')
+    rx3 = os.path.join(tmp, 'rx-mic-only.s16')
+    mic_out3 = os.path.join(tmp, 'mic-only.u8')
+    cli3_log = os.path.join(tmp, 'client-mic-only.log')
+    host3_log = os.path.join(tmp, 'host-mic-only.log')
+    cli3 = subprocess.Popen(
+        [CLIENT, '--sock', sock3, '--headless', '--audio', '--audio-dump', rx3,
+         '--mic-test', '--seconds', '4', '--stats'],
+        stdout=open(cli3_log, 'w'), stderr=subprocess.STDOUT,
+        env={**os.environ, 'SDL_AUDIODRIVER': 'dummy'})
+    time.sleep(0.4)
+    host3 = subprocess.Popen(
+        [RAWLINK, 'stream', sock3, '--test', '--audio-out', mic_out3,
+         '--seconds', '3', '--stats'],
+        stdout=open(host3_log, 'w'), stderr=subprocess.STDOUT)
+    host3.wait(timeout=10)
+    cli3.wait(timeout=10)
+    rx3_data = open(rx3, 'rb').read() if os.path.exists(rx3) else b''
+    mic_rx3 = open(mic_out3, 'rb').read() if os.path.exists(mic_out3) else b''
+    check('mic-only client sends no downstream PCM', len(rx3_data) == 0,
+          f'{len(rx3_data)} bytes')
+    check('mic-only client still sends the microphone uplink',
+          len(mic_rx3) > 0 and len(mic_rx3) % 160 == 0, f'{len(mic_rx3)} bytes')
+    if mic_rx3:
+        zc = sum(1 for a, b in zip(mic_rx3, mic_rx3[1:])
+                 if (a < 128) != (b < 128))
+        hz = zc / 2 / (len(mic_rx3) / 8000)
+        check('mic-only uplink is the 440 Hz test tone', 400 <= hz <= 480,
+              f'{hz:.0f} Hz')
+
     if not ok:
         print('\nclient log:\n' + open(cli_log).read())
         print('\nhost log:\n' + open(host_log).read())
         print('\nplayback-only client log:\n' + open(cli2_log).read())
         print('\nplayback-only host log:\n' + open(host2_log).read())
+        print('\nmic-only client log:\n' + open(cli3_log).read())
+        print('\nmic-only host log:\n' + open(host3_log).read())
     return 0 if ok else 1
 
 

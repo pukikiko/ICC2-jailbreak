@@ -32,11 +32,15 @@ umount /dev/ffs-liviraw 2>/dev/null
 # --stats is what the boot-time harness reads for T5 (first frames) even when
 # no reader is attached yet
 #
-# audio: LIVI's playback goes to the current default sink (the DAC, or the null
-# sink when there is no DAC). parec's monitor of that sink is the downstream PCM
-# rawlink multiplexes into the video stream at 44100/s16le/stereo. the car mic
-# comes back as u8/8000 mono and is written to the pipe source livi-pulse loads,
-# which is the default source LIVI's uplink captures.
+# audio: the image's /etc/livi/audio-output says where LIVI's playback goes.
+#   rawlink (default): the first sink is the null sink or the DAC, and parec's
+#       monitor of the default sink is the downstream PCM rawlink multiplexes
+#       into the video stream at 44100/s16le/stereo.
+#   dac: the PCM5102A image plays locally and does not send downstream PCM at
+#       all. the car mic still comes back as u8/8000 mono and is written to
+#       the pipe source livi-pulse loads, which is the default source LIVI's
+#       uplink captures; --audio-out alone keeps that handshake without
+#       asking for a downstream source.
 #
 # --latency-msec=60 --process-time-msec=20: the monitor is consumed in 20 ms pieces
 # with a bounded sink latency instead of PulseAudio's few-hundred-ms default. rawlink's
@@ -49,7 +53,13 @@ umount /dev/ffs-liviraw 2>/dev/null
 # --no-bands to rawlink to A/B the raw frame path.
 export PULSE_SERVER=unix:/run/pulse/native
 export HOME=/tmp
+audio_mode=$(cat /etc/livi/audio-output 2>/dev/null || echo rawlink)
+if [ "$audio_mode" = dac ]; then
+    set -- --audio-out /run/livi-audio/car-mic
+else
+    set -- --audio \
+        --audio-cmd 'sink=$(pactl get-default-sink); exec parec --device="$sink.monitor" --format=s16le --rate=44100 --channels=2 --latency-msec=60 --process-time-msec=20 --raw' \
+        --audio-out /run/livi-audio/car-mic
+fi
 exec /opt/livi/rawlink run --wayland /run/livi/wayland-livi \
-    --stick /opt/livi/usb.img --fps 24 --stats --audio \
-    --audio-cmd 'sink=$(pactl get-default-sink); exec parec --device="$sink.monitor" --format=s16le --rate=44100 --channels=2 --latency-msec=60 --process-time-msec=20 --raw' \
-    --audio-out /run/livi-audio/car-mic
+    --stick /opt/livi/usb.img --fps 24 --stats "$@"

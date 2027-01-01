@@ -1,0 +1,14 @@
+# PCM5102A image: the H616/H618 audio hub, its I2S0/TDM0 PCM5102A card (and
+# the I2S2/TDM2 Bluetooth PCM card for UWE5622 HFP calls), all built in.  The
+# driver comes from kernel-patches-pcm5102a/ (Armbian's H616 AHUB driver,
+# trimmed); the board DTS patch describes both cards.  Built in rather than
+# modular because the cards must exist before livi-pulse reads
+# /proc/asound/cards at boot and before a call starts.
+CONFIG_SND_SOC_SUNXI_AHUB=y
+CONFIG_SND_SOC_SUNXI_AHUB_DAM=y
+CONFIG_SND_SOC_SUNXI_MACH=y
+CONFIG_SND_SOC_PCM5102A=y
+# the AHUB APBIF FIFO is fed by the sun6i DMA engine (H616 uses the A100
+# config); arm64 defconfig leaves this as a module, which nothing loads in
+# the boot path
+CONFIG_DMA_SUN6I=y

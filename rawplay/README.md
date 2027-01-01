@@ -15,8 +15,8 @@ Where the pieces live:
 * the ICC2 SDK's `fb.c` / the ICC2 SDK's `input.c` — the shared panel mapping and touch input.
 * `rawplay/bench.py` — the benchmark harness; `rawplay/test_rawlink.py` tests the host.
 * `rawplay/deploy/buildroot/` — the Buildroot appliance (Orange Pi Zero 2W and a qemu
-  aarch64 `virt` board) running the LIVI + rawlink stack
-  (`rawplay/deploy/buildroot/README.md`).
+  aarch64 `virt` board) running the LIVI + rawlink stack, including the PCM5102A
+  local-audio image variant (`rawplay/deploy/buildroot/README.md`).
 
 Everything claimed here was verified in this repo, on the emulated i.MX31, under
 `--icount 2` where performance is concerned.
@@ -269,7 +269,10 @@ upstream (unit -> host):
   completes first.
 * The unit advertises its microphone format with `LI_AUDIO_CFG` in the same one-second
   heartbeat as `LI_READY`. The host answers with `LR_AUDIO_CFG`; this is the handshake
-  that keeps an old host and a new unit from sending audio at each other.
+  that keeps an old host and a new unit from sending audio at each other. A host may send
+  the config for the **microphone only** (`rawlink --audio-out` without `--audio`): it
+  then sends no `LR_AUDIO`, and the unit plays silence while its capture path runs. The
+  PCM5102A appliance image uses this so playback stays local and the car keeps the mic.
 * `LI_AUDIO` chunks are written with the ordinary upstream writer, after touch/acks/ready.
   The writer keeps a small queue (32 chunks) and the unit drops the oldest only if the
   bulk-out pipe falls far behind, which keeps call latency bounded without losing the
@@ -531,8 +534,8 @@ handling).
 * **Downstream** (`--audio`, `--audio-in PATH`, `--audio-cmd CMD`, or `--audio-test`):
   it reads raw s16le/44100/stereo from a FIFO or from a child process's stdout, cuts it
   into 20 ms chunks, and sends `LR_AUDIO_CFG` + `LR_AUDIO` after the unit advertises
-  `LI_AUDIO_CFG`. The appliance wrapper uses the default sink's monitor, so it works
-  both with the PCM5102A DAC and with the null-sink fallback:
+  `LI_AUDIO_CFG`. The default appliance wrapper uses the default sink's monitor, so it
+  works both with a DAC card and with the null-sink fallback:
 
   ```sh
   --audio --audio-cmd 'sink=$(pactl get-default-sink);
@@ -542,7 +545,11 @@ handling).
 * **Upstream** (`--audio-out PATH`): `LI_AUDIO` payloads are written to a FIFO. On the
   appliance `livi-pulse` loads `module-pipe-source source_name=livi-car-mic file=/run/livi-audio/car-mic
   format=u8 rate=8000 channels=1`; that source is the default, so LIVI's phone/assistant
-  uplink opens the car microphone without any LIVI-Lite change.
+  uplink opens the car microphone without any LIVI-Lite change. `--audio-out` no longer
+  implies `--audio`: on its own it keeps the `LI_AUDIO_CFG` handshake and the
+  microphone uplink but never sends downstream PCM. The PCM5102A appliance image uses
+  that microphone-only mode (LIVI's playback stays on the local DAC), while the default
+  image forwards the default sink as above.
 
 `--audio-test` generates a 1 kHz downstream tone and is what the tests use; `--audio-in`
 loops a raw file at EOF. The PC client has matching `--audio`, `--audio-dump FILE`,

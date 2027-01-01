@@ -36,7 +36,14 @@ boot-path drivers are built in.
 > power-domain fix, weston GL, dmabuf zero-copy) ships in the board image
 > too; its first hardware outing hit the known pre-fix GPU hang, the fix is
 > backported and the GPU path is the one to watch on the next bench run
-> (see "The Mali GPU" below). Audio is still blocked ("Needs a decision").
+> (see "The Mali GPU" below). The default image has no local audio device;
+> the separate **PCM5102A image** (`scripts/build.sh orangepi_zero2w
+> pcm5102a`) adds the H616 AHUB/I2S driver and the PCM5102A card and keeps
+> LIVI's playback on the local DAC instead of the rawlink downlink (see
+> "Audio: the PCM5102A image" below). The AHUB driver is Armbian's
+> out-of-tree series and has been verified on the live board: the PCM5102A
+> DAC, the regular audio path and the `btpcm` Bluetooth call card all work;
+> the default image is unchanged and still uses the null sink.
 >
 > The boot path is trimmed (see "Boot-time work" below): the stock PulseAudio
 > unit that stalled LIVI for ~30 s is masked, the appliance units no longer
@@ -52,12 +59,17 @@ boot-path drivers are built in.
 rawplay/deploy/buildroot/
   br2-external/
     Config.in, external.desc, external.mk
-    configs/               qemu_aarch64_virt_defconfig, orangepi_zero2w[_debug]_defconfig
+    configs/               qemu_aarch64_virt_defconfig, orangepi_zero2w[_debug]_defconfig,
+                           orangepi_zero2w_pcm5102a[_debug]_defconfig
     board/common/          post-build.sh (machine-id, unit masks, udev/getty policy)
-    board/orangepi_zero2w/ linux.fragment, uboot.fragment, boot.cmd[.debug],
-                           genimage.cfg, post-image.sh, reference/ (Wi-Fi DT notes),
+    board/orangepi_zero2w/ linux.fragment, linux-pcm5102a.fragment, uboot.fragment,
+                           boot.cmd[.debug], genimage.cfg, post-image.sh,
+                           reference/ (Wi-Fi DT notes, PCM5102A pinout research),
                            kernel-patches/ (UWE5622 SDIO, HCI quirk, H616 video
                            engine/GPU/PPU 0003-0007, H616 panfrost 0008-0010)
+                           kernel-patches-pcm5102a/ (AHUB/TDM driver and the
+                           PCM5102A + Bluetooth PCM board DT nodes; PCM5102A
+                           images only)
     board/qemu_aarch64_virt/ linux.fragment, post-image.sh
     package/rawlink/       builds ../../../rawplay/out/rawlink (local site method)
     package/weston-touch/  builds weston-touch.so against the image's libweston
@@ -78,6 +90,9 @@ rawplay/deploy/buildroot/
     scripts/build.sh qemu                       # x86 host, any distro + qemu-system-aarch64
     scripts/build.sh orangepi_zero2w            # release image
     scripts/build.sh orangepi_zero2w debug      # UART console + initcall_debug + ffmpeg
+    scripts/build.sh orangepi_zero2w pcm5102a   # local PCM5102A output (see Audio)
+    scripts/build.sh orangepi_zero2w pcm5102a-debug
+                                                # PCM5102A + UART console
 
     scripts/run-qemu.sh                         # interactive serial console
     tests/smoke.sh                              # boot, wait for T6, checks, non-zero on failure
@@ -85,6 +100,7 @@ rawplay/deploy/buildroot/
     scripts/boottime.sh board serial.log        # parse a captured debug serial log
 
     scripts/flash.sh build/orangepi_zero2w/images/sdcard.img /dev/sdX
+    scripts/flash.sh build/orangepi_zero2w-pcm5102a/images/sdcard.img /dev/sdX
 
 Buildroot is fetched and pinned by `build.sh` (**2026.08.1**, see "Pin" below)
 and the external tree is applied with `BR2_EXTERNAL`; rawlink, weston-touch
@@ -400,63 +416,176 @@ One upgrade detail:
   the cached file has no `v4l2slh264dec`; the next livi start rescans and
   writes a fresh cache.
 
-### Audio: the PCM5102A cannot bind on mainline H618 today
+### Audio: the PCM5102A image (local I2S output)
 
-* The decided DAC is an external I2S PCM5102A with a `simple-audio-card`
-  node. **Mainline has no H616/H618 I2S support at all**: Linux 6.12/6.18's
-  `sun50i-h616.dtsi` has no `i2s` node (only the analog `codec@5096000`,
-  added for the 24-pin expansion), and `sound/soc/sunxi/sun4i-i2s.c` has no
-  H616-compatible string (`sun50i-h6-i2s` is the newest Allwinner entry).
-  The pinctrl driver does expose `i2s0` (PA5-9, PI0-4), `i2s2` (PG10-14) and
-  `i2s3` (PH5-9), so the blocks exist; the DAI driver binding does not.
-* Armbian carries the out-of-tree path: `Sound-for-H616-H618-Allwinner-SOCs`
-  (5 400 lines) plus `sun50i-h616-Add-the-missing-digital-audio-nodes`,
-  which add an AHUB platform/machine driver and vendor
-  `allwinner,sunxi-ahub-daudio` nodes — not the mainline `sun4i-i2s` driver
-  and not the `pcm5102a` codec binding. Even with those patches the machine
-  driver is the vendor `soundcard-mach`, not `simple-audio-card`.
-* Consequence: the board device tree does **not** get a non-binding I2S
-  patch. The audio daemon ships a **null sink fallback** and LIVI starts
-  and projects regardless; the DAC is a decision point (below). qemu uses
-  the null sink and says so. This is exactly the brief's stop condition
-  "the PCM5102A cannot be made to work ... on the chosen kernel".
-* Header pin numbers were not verified: the Orange Pi schematic PDF is a
-  Google Drive file and the folder's download quota was exhausted. The
-  pinctrl functions above are the candidate signals; the actual header
-  mapping must come from the schematic before anything is wired (do not
-  trust a guessed Pi-compatible pinout). This is recorded, not guessed.
+The H616/H618 has no standalone I2S controller and no mainline DAI: **I2S0 is
+TDM port 0 inside the audio hub** (AHUB at `0x05097000`), fed through APBIF
+FIFO 0 with DMA request 3. Linux 6.12/6.18 has no AHUB driver, and
+`sound/soc/sunxi/sun4i-i2s.c` has no H616-compatible string. The
+`orangepi_zero2w_pcm5102a` image therefore carries Armbian's out-of-tree
+driver and wires the DAC to the vendor machine driver, not to
+`simple-audio-card`:
 
-### Audio over rawlink (independent of the DAC decision)
+* **Driver** — `kernel-patches-pcm5102a/0001-ASoC-sunxi-add-H616-H618-AHUB-audio.patch`
+  is the driver and clock part of Armbian's *Sound for H616, H618 Allwinner
+  SOCs* series (Stephen Graf / The-going). It adds `sound/soc/sunxi_v2`
+  (AHUB/TDM platform, DAM regmap and `soundcard-mach` machine driver), the
+  missing H616 audio-PLL setup, and the DAI probe/remove hooks those drivers
+  use. The analog codec, HDMI wiring and DTS hunks are dropped, and the
+  machine driver's `driver->ops` tests are NULL-safe because the mainline
+  `pcm5102a` codec registers no `snd_soc_dai_ops`. It also fixes
+  `sunxi_ahub_dai_set_bclk_ratio()` for 8 kHz frames: the old switch put
+  divide-by-128 (6 kHz LRCK) in `BCLKDIV` instead of divide-by-96; the
+  function now maps the module-clock divisor (`ratio / 2`) to the register
+  encoding, so 8 kHz master-mode streams run at 512 kHz BCLK / 8 kHz LRCK.
+* **Device tree** — `kernel-patches-pcm5102a/0002-...-add-pcm5102a.patch`
+  adds the AHUB DAM node, the AHUB0 platform and machine nodes, the
+  `ti,pcm5102a` codec and the PI0-PI4 pin groups to
+  `sun50i-h618-orangepi-zero2w.dts`. The card is named `pcm5102a`, is
+  playback-only, and leaves MCLK off (`mclk-fs = 0`): the PCM5102A modules
+  derive their clocks from BCK. `pll-fs = <4>` gives the AHUB driver the
+  44.1/48 kHz clock point it expects. The same patch also adds the AHUB2 /
+  TDM2 platform and machine nodes, the PG11-PG14 `i2s2` pin group and the
+  dummy-codec `btpcm` card used for Bluetooth HFP calls (see "Bluetooth call
+  audio" below).
+* **Wiring** — the definitive pinout is in
+  `board/orangepi_zero2w/reference/pcm5102a-pinout.md`. Quick version:
+  5 V → pin 2 (or 4), GND → pin 6 (or any of 9/14/20/25/30/34/39),
+  pin 12 (PI1/`PCM_CLK`) → DAC BCK, pin 35 (PI2/`PCM_FS`) → DAC LCK/LRCK,
+  pin 40 (PI3/`PCM_DOUT`) → DAC DIN, and DAC SCK → GND (the module's
+  `SCK=GND` jumper) for the default `mclk-fs = 0` internal-PLL mode. Pin 38
+  (PI4/`PCM_DIN`) is the SoC input and stays unconnected. Pin 29
+  (PI0/`H_I2S0_MCLK`) is optional MCLK: only connect it to DAC SCK after
+  opening the SCK=GND jumper and setting `mclk-fs = <256>`. The Orange Pi
+  schematic calls pin 12 `PCM_CLK`, which is BCK (bit clock), not the DAC's
+  SCK. Header orientation: top view with the 40-pin header along the bottom
+  edge and microSD on the right: pin 1 is the square inner-row pad at the
+  microSD end; odd pins are the inner row, even pins the outer row, and
+  numbering increases from microSD to the 24-pin FPC. On the 3.3 V side
+  keep DAC `FMT` = GND (I2S), `XSMT` = 3.3 V (unmute), `FLT` = GND, `DEMP`
+  = GND and `SCK` = GND (the `SCK=GND` link). Many GY-PCM5102 clones ship
+  with the H1L–H4L and SCK=GND solder jumpers **open**; bridge them (or
+  temporary-wire the 9-pin header FLT/DEMP/FMT to AGND and XSMT to A3V3),
+  otherwise `XSMT`/`FMT` float, the DAC is muted/ambiguous, and touching
+  the pads can produce a dirty tone. The GY-PCM5102 board has 3.3 V
+  regulators on VIN, so feed it 5 V from pin 2/4 (a bare 3.3 V-only module
+  must use pins 1/17 instead).
+* **Kernel config** — `linux-pcm5102a.fragment` builds
+  `SND_SOC_SUNXI_AHUB`, its DAM/machine parts, `SND_SOC_PCM5102A` and
+  `DMA_SUN6I` in. They are built in, not modules, because the cards must
+  exist before `livi-pulse` reads `/proc/asound/cards` at boot and before a
+  call starts. The qemu image keeps the null sink and does not include any
+  of this.
 
-LIVI's audio no longer has to stop at the null sink. `rawlink` carries it to
-the ICC over the same vendor interface:
+* **Routing** — `livi-pulse` already prefers the first ALSA card whose name
+  mentions `pcm5102`; it loads that card as `module-alsa-sink` before the
+  null sink, so the DAC is PulseAudio's default and LIVI's playback goes
+  there. The null sink remains as the fallback if the card fails to probe.
+  The script also repairs `/dev/snd/*` group/mode to `root:audio 0660` before
+  starting PulseAudio: `systemd-udev-trigger` is masked on this image, so
+  the boot-time devtmpfs ALSA nodes otherwise stay `root:root 0600` and the
+  daemon (running as the `pulse` user, group `audio`) cannot open them and
+  falls back to the null sink.
+* **rawlink** — the PCM5102A image installs `/etc/livi/audio-output` containing
+  `dac`. `rawlink-wait` then runs `rawlink` with `--audio-out` only: the
+  microphone uplink to the car is kept (the `LI_AUDIO` handshake and the
+  `car-mic` pipe), but no sink monitor is captured and no downstream
+  `LR_AUDIO` chunks are sent. The default image keeps the `rawlink` mode and
+  forwards the default sink, exactly as before.
+* **Bench check** — boot the `pcm5102a-debug` image and check
+  `dmesg | grep -i -e ahub -e pcm5102`, `aplay -l` (cards `pcm5102a` and
+  `btpcm`), `pactl info` (`Default Sink: ...livi-dac`), then
+  `speaker-test -D default -c 2` and a LIVI sound. The live board has both
+  cards; the DAC path is the regular-audio path and `btpcm` is only used by
+  the helper during a phone call. The default image remains unchanged (null
+  sink, CD audio forwarded through rawlink) and keeps the SCO-socket call
+  bridge since it does not build the AHUB driver.
 
-* `rawlink-wait` starts `parec` on the **default sink's monitor** and passes
-  its stdout to `rawlink --audio-cmd`. That is s16le/44100/stereo, which
-  `rawlink` chunks into 20 ms `LR_AUDIO` messages interleaved with the video.
-  It works with the PCM5102A card when one exists and with `livi-null`
-  otherwise. `parec --latency-msec=60 --process-time-msec=20` and the null
-  sink's `norewinds=1` (a 50 ms block; module-null-sink has no latency_msec
-  argument in PulseAudio 17) keep the monitor from adding PulseAudio's
-  few-hundred-ms default; `rawlink` queues at most six video-delayed chunks
-  and the unit starts playback with four (80 ms), growing only after an
-  underrun. With audio the run-mode video pipe is 256 KB, so only about one
-  ffs request can sit in front of PCM.
+### Bluetooth call audio (HFP SCO over I2S2)
+
+Regular audio on the PCM5102A image is the local DAC path above; Bluetooth
+**phone call** audio is a separate path. The UWE5622/AW859A does not carry
+SCO voice packets over HCI: its PCM pins are wired on the board to H616
+I2S2, so the kernel SCO socket connects and bounds the call but delivers no
+audio. That is why a call showed `[sco] audio connected (mtu 240)` followed
+by silence even though A2DP and the DAC worked.
+
+* **Card** — the AHUB2/TDM2 platform node (`apb_num = 2`, DMA request 5,
+  `tdm_num = 2`) and `ahub2_mach` create ALSA card `btpcm` with playback and
+  capture, using the PG11-PG14 `i2s2` pins (BT-PCM-CLK/BCLK,
+  BT-PCM-SYNC/LRCK, BT-PCM-DIN/DOUT0, BT-PCM-DOUT/DIN0). Unlike the vendor
+  `ahubi2s2` node (which lists the SoC as master with 32-bit slots), the
+  UWE5622 on this board drives its own PCM clocks as master: ~256 kHz BCLK,
+  8 kHz LRCK, 16-bit stereo-framed slots, with the controller's LRCK edge
+  opposite AHUB slot 0. The working node therefore points
+  `frame-master`/`bitclock-master` at the dummy codec node (SoC consumer),
+  sets `slot-width = <16>` and `soundcard-mach,frame-inversion`, with
+  `pll-fs = <4>` and `mclk-fs = <256>`. `livi-pulse` only matches
+  `pcm5102`/`livi` for its sink, so `btpcm` never becomes the default
+  playback sink.
+* **Helper** — `livi-lite-patches/0005-use-bt-pcm-alsa-for-hfp-call-audio.patch`
+  makes LIVI's SCO bridge check for card `btpcm` when a call starts. When it
+  exists, the helper captures caller audio from the card's mono capture
+  stream (8 kHz S16_LE) into the call feed and plays the microphone tap to
+  the card's stereo playback stream (mono duplicated into both 16-bit
+  slots), while polling the SCO socket only for hang-up. Without the card
+  (default/qemu/other boards) it falls back to the original SCO-socket
+  bridge unchanged. The helper links `alsa-lib` (`livi-lite` selects and
+  depends on it) and overrides the capture stream's start threshold to 1
+  like `arecord`; `snd_pcm_set_params` otherwise sets the whole-buffer
+  threshold, which makes capture fail with EIO on the sunxi AHUB.
+* **Verification** — `/proc/asound/cards` lists `pcm5102a` (card 0) and
+  `btpcm` (card 1); the live board has both. With the AHUB `loopback debug`
+  control set to 1 on card 1, the helper's ALSA bridge recovered a test
+  tone end-to-end. On a real HFP call with the paired Pixel 10 Pro XL the
+  helper logged `call audio uses ALSA card btpcm (hw:1)`, captured clean
+  8 kHz mono speech, and the call audio was clean on the local DAC output.
+  The microphone return path uses the same card (mono duplicated into both
+  16-bit slots by the helper); it is covered by the loopback test, but a
+  real-car microphone check still needs the car's mic source. At hang-up the
+  UWE5622 stops its PCM clocks, so ALSA reads/writes end with EIO just
+  before the SCO socket closes; that is the call ending, not a mid-call
+  failure. The chip's `g_sys_sco_transmit_mode` stays at its default 0.
+
+### Audio over rawlink (default image and microphone)
+
+LIVI's audio can stop at the null sink or reach the DAC locally, and the
+microphone still goes back to the ICC over the same vendor interface:
+
+* In the **default image**, `rawlink-wait` starts `parec` on the **default
+  sink's monitor** and passes its stdout to `rawlink --audio-cmd`. That is
+  s16le/44100/stereo, which `rawlink` chunks into 20 ms `LR_AUDIO` messages
+  interleaved with the video. `parec --latency-msec=60 --process-time-msec=20`
+  and the null sink's `norewinds=1` (a 50 ms block; `module-null-sink` has no
+  `latency_msec` argument in PulseAudio 17) keep the monitor from adding
+  PulseAudio's few-hundred-ms default; `rawlink` queues at most six
+  video-delayed chunks and the unit starts playback with four (80 ms), growing
+  only after an underrun. With audio the run-mode video pipe is 256 KB, so
+  only about one ffs request can sit in front of PCM.
+* In the **PCM5102A image**, the same `--audio-out` argument is used on its
+  own. From this build, `--audio-out` without `--audio` is the
+  **microphone-only mode**: rawlink still sends `LR_AUDIO_CFG` so the unit
+  starts its capture path, and writes every upstream `LI_AUDIO` chunk to the
+  pipe, but it never opens a downstream source and never sends `LR_AUDIO`.
+  `rawplay/test_audio.py` covers that mode.
 * `livi-pulse` loads `module-pipe-source source_name=livi-car-mic
   file=/run/livi-audio/car-mic format=u8 rate=8000 channels=1`. It is the
   default source, so LIVI's phone/assistant uplink opens the car microphone
   with no LIVI-Lite change. `rawlink --audio-out` writes the upstream
   `LI_AUDIO` payload there.
 * The unit's `rawplay` opens the preferred QNX PCM playback/capture devices,
-  plays the s16le/44100/stereo stream, and captures the codec's native
-  s16/stereo input, mixing/resampling it to u8/8000 mono. `--no-audio` turns
-  both directions off.
+  plays the s16le/44100/stereo stream when it receives one, and captures the
+  codec's native s16/stereo input, mixing/resampling it to u8/8000 mono.
+  `--no-audio` turns both directions off. In the PCM5102A image the unit
+  opens playback on the handshake but receives no downstream chunks, so it
+  plays silence there while its microphone keeps working.
 
-`rawplay/test_audio.py` covers the socket/SDL path, `rawplay/test_audio_qemu.py`
-covers the emulator (downstream always, upstream with `AUDIO_QEMU_PA=1`), and
-the real appliance was exercised over USB with a 1 kHz downstream tone and a
-440 Hz `--mic-test` uplink. The local DAC remains a hardware decision; the
-projection audio path to the car does not depend on it.
+`rawplay/test_audio.py` covers the socket/SDL path, including the mic-only
+case, `rawplay/test_audio_qemu.py` covers the emulator (downstream always,
+upstream with `AUDIO_QEMU_PA=1`), and the real appliance was exercised over
+USB with a 1 kHz downstream tone and a 440 Hz `--mic-test` uplink. The local
+DAC path is the PCM5102A image above; the projection audio path to the car
+does not depend on it.
 
 ### RAM
 
@@ -551,7 +680,7 @@ are the check on real hardware.
   already-flashed card moves to the new defaults. `livi.service` also sets
   `LIVI_UI_SIZE=800x480`, which fresh installs size their projection
   defaults from (and `livi-ui` opens at).
-* The checkout next to this repo carries four local changes on top of
+* The checkout next to this repo carries five local changes on top of
   LIVI-Lite `main`, all kept as reference patches under
   `livi-lite-patches/`: `0001-reconnect-wake-paired-phones.patch` (the
   wireless first-session wake, see "Android Auto wireless"),
@@ -561,15 +690,18 @@ are the check on real hardware.
   `0003-recover-stale-bluez-connection.patch` (a `br-connection-busy`
   BlueZ attempt that outlived the phone's profile link is cleared with
   `Device1.Disconnect` before the next page; without it the helper paged
-  forever and the panel stayed on "phone connected"), and
+  forever and the panel stayed on "phone connected"),
   `0004-show-projection-above-ui.patch` (the main UI had no app id and was
   treated as a dialog, so its opaque placeholder covered the video plane;
   it is classified by its `livi:<role>` title and the video is collected
-  above the main UI but below real dialogs). Buildroot's
-  livi-lite package uses the local site method and never applies patches
-  for it, so apply the references by hand to a fresh checkout before
-  building. The build script itself lives at `buildroot/scripts/`; the
-  package path points there, not at the old `deploy/scripts/` location.
+  above the main UI but below real dialogs), and
+  `0005-use-bt-pcm-alsa-for-hfp-call-audio.patch` (the Linux HFP SCO bridge
+  uses the `btpcm` ALSA card when present for UWE5622 I2S2 call audio, see
+  "Bluetooth call audio" above). Buildroot's livi-lite package uses the
+  local site method and never applies patches for it, so apply the
+  references by hand to a fresh checkout before building. The build script
+  itself lives at `buildroot/scripts/`; the package path points there, not
+  at the old `deploy/scripts/` location.
 
 ## Image design and why
 
@@ -639,10 +771,10 @@ are the check on real hardware.
   `boot.scr` load; no network/fastboot in the board defconfig to start
   with). The SPL/TF-A stages are untouched.
 * **Audio**: PulseAudio 17 system daemon, one process, started before LIVI;
-  `livi-pulse` writes the DAC sink first when `/proc/asound/cards` names a
-  PCM5102/livi card and the null sink otherwise, then the null sink; the
-  first sink loaded is PulseAudio's default with no state to restore
-  (LIVI's `pactl` calls need a default sink at startup). It also loads the
+  `livi-pulse` loads the DAC sink first when `/proc/asound/cards` names a
+  PCM5102/livi card, and always loads the null sink afterwards. The first
+  sink loaded is PulseAudio's default with no state to restore (LIVI's
+  `pactl` calls need a default sink at startup). It also loads the
   `livi-car-mic` u8/8000 pipe source as the default capture source. The stock
   `pulseaudio.service` is masked: it would start a second, unconfigured
   daemon that takes `/run/pulse/pid`, and its `ExecStartPost` retry loop
@@ -878,10 +1010,10 @@ unit, the Rust helper's root installs).
 
 **Does not prove**: H618 USB throughput (virtual UDC), any real USB
 electrical/timing behaviour, Wi-Fi/BT (UWE5622 driver absent; hwsim is not
-a phone), I2S/PCM5102A audio (no driver, no card), real SD-card or CPU
-timing, or that the car's i.MX31 rawsplay accepts any of it. The smoke
-test's mass-storage check exercises usb-storage and the read-only LUN
-inside the guest.
+a phone), the board-only PCM5102A/AHUB path (qemu keeps the null sink and
+has no H616 audio hub), real SD-card or CPU timing, or that the car's i.MX31
+rawsplay accepts any of it. The smoke test's mass-storage check exercises
+usb-storage and the read-only LUN inside the guest.
 
 qemu-specific observations worth knowing:
 
@@ -932,8 +1064,13 @@ information out of a first power-on.
    in high speed, `usb/homebrew/apps/usbhs.sh`), `/fs/usb0` mounts and the
    launcher's rawplay button starts the player; then check the panel shows
    LIVI, touch round-trips, and the panel keys tap their LIVI actions.
-5. Audio: `aplay`/`speaker-test` cannot work until item 2 of "Needs a
-   decision" is resolved; the null sink proves the daemon and `pactl` path.
+5. Audio: the default image proves PulseAudio and the `pactl`/null-sink
+   path. For the PCM5102A image check `aplay -l` (cards `pcm5102a` and
+   `btpcm`), `dmesg | grep -i -e ahub -e pcm5102`, `pactl info` (default
+   sink `livi-dac`) and `speaker-test -D default -c 2` with the DAC wired
+   per the Audio section. On the live board both cards enumerate and a
+   paired-phone HFP call produced clean call audio through the DAC; see
+   "Bluetooth call audio" for the `btpcm` path.
 6. Wireless: `ip link` should show `wlan0` (firmware load in `dmesg`:
    `loading image [wcnmodem.bin] successfully`), `bluetoothctl list`
    should show `hci0` once `uwe5622-bluetooth.service` binds `/dev/ttyBT0`.
@@ -1073,14 +1210,24 @@ placeholder.
       the deployment stays the same;
    b. accept wired-only, which for LIVI means no phone session at all; not
       useful.
-2. **I2S/PCM5102A (blocks audio).** Mainline has no H616 I2S DAI. Options:
-   a. port Armbian's H616 AHUB series and wire the PCM5102A to the vendor
-      machine driver (not `simple-audio-card`), which is a real driver port;
-      b. use the H618's internal `codec@5096000` LINEOUT instead of the DAC
-      if the Zero 2W routes it (needs the schematic; not established);
-   c. ship without the local DAC and accept that the appliance has no
-      speaker output; projection audio still reaches the car through
-      rawlink, so this only affects local appliance sounds.
+2. **I2S/PCM5102A (resolved for the PCM5102A image; board bench
+   outstanding).** Mainline has no H616 I2S DAI, so the
+   `orangepi_zero2w_pcm5102a` image carries Armbian's out-of-tree AHUB
+   driver and the vendor `soundcard-mach` machine driver (not
+   `simple-audio-card`), plus the mainline `pcm5102a` codec and the I2S0 pin
+   group. The default image is unchanged and still uses the null sink or
+   forwards the default sink over rawlink. Remaining work is a board bench
+   of the AHUB driver, checking whether the DAC module is strapped for
+   BCK-derived clocks (`mclk-fs = 0`, SCK tied to GND, the default here) or
+   wants MCLK on PI0 (`mclk-fs = 256`, SCK=GND jumper opened and pin 29
+   wired to DAC SCK).  The full pinout research is in
+   `board/orangepi_zero2w/reference/pcm5102a-pinout.md`.  The driver is
+   GPL-2.0 kernel code carried as a board patch; it is not part of the
+   userspace tree.
+   The alternatives that were considered remain: the H618's internal
+   `codec@5096000` LINEOUT (needs the schematic and does not reach an
+   external DAC) and shipping without local audio (projection audio still
+   reaches the car through rawlink).
 3. **MUSB throughput.** If the bench measurement in `scripts/throughput.sh`
    is below ~11.5 MB/s the 15 fps minimum fails; the response would be
    switching to the MUSB host-capable port wiring or a different SoC/board
@@ -1097,7 +1244,8 @@ placeholder.
 ## Limits / future work
 
 * The board runs on hardware (Wi-Fi/BT, AP, rawlink, LIVI, hardware video
-  decode — see the sections above); audio is the remaining blocked block.
+  decode — see the sections above); the default image has no local DAC, and
+  the PCM5102A image's AHUB path still needs its first board bench run.
   The GPU/Mesa stack ships and the zero-copy video path is wired to it,
   but its first clean bench run (after the panfrost H616 backports) is
   still outstanding (see "The Mali GPU"). Board boot time is not yet
@@ -1108,8 +1256,10 @@ placeholder.
   host.
 * `initcall_debug` parsing is only exercised by debug images; the qemu
   kernel does not use it.
-* Audio is blocked above; the helper's hostapd/BT paths are otherwise live
-  on the board now.
+* Audio: the default image has no local DAC and uses the null sink or the
+  rawlink downlink; the PCM5102A image carries the AHUB driver and needs a
+  board bench. The helper's hostapd/BT paths are otherwise live on the board
+  now.
 * The GStreamer registry on `/data` removes the per-boot plugin scan after
   the first boot; a readahead/pre-warm pass over `/opt/livi` is the next
   lever on the board's SD card.
